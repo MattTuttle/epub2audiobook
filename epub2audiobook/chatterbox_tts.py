@@ -1,0 +1,127 @@
+"""Chatterbox (Resemble AI) wrapper with the same interface as KokoroEngine. English only.
+
+A Chatterbox "voice" is the path of a short reference recording to clone; an empty voice means the
+narrator that ships with the model.
+"""
+from __future__ import annotations
+
+import importlib
+import logging
+import subprocess
+import threading
+import warnings
+from typing import Optional
+
+import numpy as np
+
+from .audio import SAMPLE_RATE, find_ffmpeg, trim_silence
+from .tts import resolve_device
+
+log = logging.getLogger(__name__)
+
+INSTALL_HINT = "uv pip install --python .venv chatterbox-tts==0.1.7 --override chatterbox-overrides.txt"
+MAX_CHARS = 300      # longer chunks make the model drift
+_ATTEMPTS = 3
+
+
+def _silence_library() -> None:
+    """Chatterbox prints and draws a tqdm bar for every chunk, which would drown our own progress line."""
+    warnings.filterwarnings("ignore", category=FutureWarning)
+    warnings.filterwarnings("ignore", category=UserWarning, module="torch")
+    for name in ("huggingface_hub", "huggingface_hub.utils._http", "huggingface_hub.file_download", "chatterbox"):
+        logging.getLogger(name).setLevel(logging.ERROR)
+    from transformers.utils import logging as hf_logging
+    hf_logging.set_verbosity_error()
+    for name in ("chatterbox.models.t3.t3", "chatterbox.models.s3gen.flow_matching"):
+        mod = importlib.import_module(name)
+        mod.tqdm = lambda it, *a, **k: it
+        mod.print = lambda *a, **k: None
+
+
+def _length_error(text: str, seconds: float) -> float:
+    """0 when `seconds` is a believable reading time for `text`, else how far outside the range it is."""
+    shortest, longest = len(text) / 30.0, 2.0 + len(text) / 7.0
+    return max(0.0, shortest - seconds, seconds - longest)
+
+
+def change_tempo(a: np.ndarray, speed: float) -> np.ndarray:
+    """Change speaking speed without changing pitch (Chatterbox has no speed control of its own)."""
+    if a.size == 0 or abs(speed - 1.0) < 1e-3:
+        return a
+    raw = ["-f", "f32le", "-ar", str(SAMPLE_RATE), "-ac", "1"]
+    out = subprocess.run([find_ffmpeg() or "ffmpeg", "-hide_banner", "-loglevel", "error", *raw, "-i", "pipe:0",
+                          "-af", f"atempo={speed}", *raw, "pipe:1"],
+                         input=a.astype("<f4").tobytes(), capture_output=True, check=True).stdout
+    return np.frombuffer(out, dtype="<f4").astype(np.float32)
+
+
+class ChatterboxEngine:
+    """Thread-safe (serialised) text-to-speech using Chatterbox or Chatterbox Turbo."""
+
+    def __init__(self, device: Optional[str] = "auto", turbo: bool = False, exaggeration: float = 0.5,
+                 cfg_weight: float = 0.5, temperature: float = 0.8):
+        self.name = "Chatterbox Turbo" if turbo else "Chatterbox"
+        self.device = resolve_device(device)
+        self.turbo = turbo
+        self._gen_args = {"temperature": temperature}
+        if not turbo:  # Turbo has neither control
+            self._gen_args.update(exaggeration=exaggeration, cfg_weight=cfg_weight)
+        self._model = None
+        self._builtin_conds = None
+        self._voice = ""
+        self._lock = threading.Lock()
+
+    def _prepare(self, voice: str) -> None:
+        """Load the model if needed and condition it on `voice`. Call with the lock held."""
+        if self._model is None:
+            try:
+                if self.turbo:
+                    from chatterbox.tts_turbo import ChatterboxTurboTTS as Model
+                else:
+                    from chatterbox.tts import ChatterboxTTS as Model
+            except ImportError as e:
+                raise RuntimeError(f"Chatterbox is not usable ({e}). Install it with:\n  {INSTALL_HINT}") from e
+            _silence_library()
+            self._model = Model.from_pretrained(self.device)
+            if self.turbo:  # with numpy 2 its loudness step turns the recording into float64, which the model rejects
+                norm = self._model.norm_loudness
+                self._model.norm_loudness = lambda *a, **k: norm(*a, **k).astype(np.float32)
+            self._builtin_conds = self._model.conds
+            self._voice = ""
+        if voice != self._voice:
+            if voice:
+                self._model.prepare_conditionals(voice)
+            else:
+                self._model.conds = self._builtin_conds
+            self._voice = voice
+
+    def warm_up(self, lang: str, voice: str) -> None:
+        with self._lock:
+            self._prepare(voice)
+
+    def synthesize(self, text: str, voice: str, lang: str, speed: float = 1.0) -> np.ndarray:
+        """Return float32 mono audio at 24 kHz for `text` (empty array if there is nothing to say)."""
+        text = text.strip()
+        if not any(c.isalnum() for c in text):  # the model babbles when given only punctuation
+            return np.zeros(0, dtype=np.float32)
+        best, best_err = np.zeros(0, dtype=np.float32), float("inf")
+        with self._lock:
+            self._prepare(voice)
+            # Sampling occasionally cuts a chunk short or rambles on; the length gives that away.
+            for _ in range(_ATTEMPTS):
+                a = self._model.generate(text, **self._gen_args).cpu().numpy().astype(np.float32).reshape(-1)
+                err = _length_error(text, trim_silence(a).size / SAMPLE_RATE)
+                if err < best_err:
+                    best, best_err = a, err
+                if err == 0:
+                    break
+                log.info("implausible length for %r, sampling again", text[:60])
+        return change_tempo(best, speed)
+
+    def release(self) -> None:
+        with self._lock:
+            self._model = self._builtin_conds = None
+            self._voice = ""
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()

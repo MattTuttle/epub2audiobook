@@ -147,6 +147,29 @@ Android: any audiobook player that reads M4B (Smart AudioBook Player, Voice, Lis
 .venv\Scripts\python.exe -m epub2audiobook book.epub --help
 ```
 
+### Chatterbox (command line only)
+
+[Chatterbox](https://github.com/resemble-ai/chatterbox) is an optional second engine: more expressive
+than Kokoro and able to clone a voice from a short recording, but English only and far slower. Add it
+to the existing environment (this needs `uv`; plain pip cannot relax Chatterbox's outdated version pins):
+
+```sh
+uv pip install --python .venv chatterbox-tts==0.1.7 --override chatterbox-overrides.txt
+```
+
+```sh
+.venv/bin/python -m epub2audiobook book.epub -e chatterbox                  # built-in voice
+.venv/bin/python -m epub2audiobook book.epub -e chatterbox-turbo            # smaller, faster model
+.venv/bin/python -m epub2audiobook book.epub -e chatterbox -v narrator.wav  # clone a voice
+.venv/bin/python -m epub2audiobook book.epub -e chatterbox --exaggeration 0.7 --cfg-weight 0.3
+```
+
+Pick 10-30 seconds where only that person speaks, without music or applause. The models take the delivery from the
+first 6-15 seconds, so start on a good passage, and do not pass a whole programme to `-v`. Clone only people who agreed
+to it. The models
+(about 3-4 GB each) download on first use and need about 4 GB of VRAM. Chatterbox puts an inaudible
+watermark in everything it generates. Try one short section first (`-c 8`) to judge voice and speed.
+
 ## Project layout
 
 | File | Purpose |
@@ -154,6 +177,7 @@ Android: any audiobook player that reads M4B (Smart AudioBook Player, Voice, Lis
 | `epub2audiobook/epub_parser.py` | EPUB → chapters/blocks; section classification; note/page-number/header stripping |
 | `epub2audiobook/textproc.py` | text normalisation (note markers, typography, roman numerals) and sentence-aware chunking |
 | `epub2audiobook/tts.py` | Kokoro engine wrapper (device selection, per-language pipelines) |
+| `epub2audiobook/chatterbox_tts.py` | optional Chatterbox engine wrapper (voice cloning, tempo, retry of bad takes) |
 | `epub2audiobook/audio.py` | silence trimming/pauses/levelling, per-chapter AAC encoding, M4B mux with chapters/cover, Apple audiobook tagging |
 | `epub2audiobook/converter.py` | orchestration: credits, chapters, overlapped encoding, progress/cancel, per-chapter cache |
 | `epub2audiobook/gui.py` | wxPython application |

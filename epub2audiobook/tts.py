@@ -46,6 +46,8 @@ class KokoroEngine:
     out-of-dictionary English words) is provided by the `espeakng-loader` wheel.
     """
 
+    name = "Kokoro"
+
     def __init__(self, device: Optional[str] = "auto", repo_id: str = REPO_ID):
         self.device = resolve_device(device)
         self.repo_id = repo_id

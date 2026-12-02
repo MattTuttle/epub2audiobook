@@ -23,6 +23,7 @@ import numpy as np
 from . import __version__
 from .audio import (SAMPLE_RATE, build_m4b, encode_chapter_aac, fade_edges, find_ffmpeg, fmt_hms, normalize_level,
                     prepare_cover, silence, trim_silence, write_wav)
+from .chatterbox_tts import ChatterboxEngine
 from .epub_parser import Book, Chapter
 from .textproc import chunk_paragraph, normalize_text
 from .tts import KokoroEngine
@@ -77,11 +78,14 @@ class ConvertOptions:
     pause_chapter_start: float = 0.7
     pause_chapter_end: float = 1.2
     target_rms_db: float = -20.0
+    engine_key: str = ""           # whatever else shapes the audio (engine, its settings); "" = Kokoro
 
     def cache_key(self) -> str:
         d = asdict(self)
         for k in ("output_path", "device", "bitrate", "keep_work_files", "work_dir", "encode_workers"):
             d.pop(k, None)
+        if not self.engine_key:    # keep chapters cached before this field existed valid
+            d.pop("engine_key")
         d["v"] = __version__
         return repr(sorted(d.items()))
 
@@ -94,7 +98,7 @@ ChapterCb = Callable[[int, str], None]   # (chapter.index or 0 for credits, stat
 class Converter:
     def __init__(self, book: Book, chapters: list[Chapter], options: ConvertOptions,
                  on_progress: Optional[ProgressCb] = None, on_log: Optional[LogCb] = None,
-                 cancel_event: Optional[threading.Event] = None, engine: Optional[KokoroEngine] = None,
+                 cancel_event: Optional[threading.Event] = None, engine: Optional[KokoroEngine | ChatterboxEngine] = None,
                  on_chapter: Optional[ChapterCb] = None):
         self.book = book
         self.chapters = chapters
@@ -140,15 +144,17 @@ class Converter:
 
         self.total_chars = sum(ch.chars + len(ch.title) for ch in self.chapters)
         self.done_chars = 0
-        voice = opt.voice or default_voice(opt.lang)
+        voice = opt.voice
+        if not voice and isinstance(self.engine, KokoroEngine):
+            voice = default_voice(opt.lang)
         workers = opt.encode_workers or max(1, min(4, (os.cpu_count() or 2) // 2))
 
         self._log(f"Book: {self.book.title} — {self.book.author or 'unknown author'}")
-        self._log(f"Language: {opt.lang}  Voice: {voice}  Speed: {opt.speed}  Chapters: {len(self.chapters)}  "
+        self._log(f"Language: {opt.lang}  Voice: {voice or 'built-in'}  Speed: {opt.speed}  Chapters: {len(self.chapters)}  "
                   f"AAC {opt.bitrate} ({workers} encoder thread{'s' if workers > 1 else ''})")
-        self._progress(0.0, "Loading Kokoro model…")
+        self._progress(0.0, f"Loading {self.engine.name} model…")
         self.engine.warm_up(opt.lang, voice)
-        self._log(f"Kokoro loaded on {self.engine.device.upper()}")
+        self._log(f"{self.engine.name} loaded on {self.engine.device.upper()}")
 
         # (index, title, m4a_path, duration) in playback order; futures fill in durations
         items: list[tuple[int, str, Path, float]] = []

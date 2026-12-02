@@ -1,0 +1,12 @@
+# chatterbox-tts 0.1.7 pins old versions (torch 2.6, numpy 1.x, ...) that would break the Kokoro setup,
+# but it works with current ones. Install it into the same environment with:
+#   uv pip install --python .venv chatterbox-tts==0.1.7 --override chatterbox-overrides.txt
+torch
+torchaudio
+numpy
+transformers
+diffusers>=0.29
+librosa>=0.11
+safetensors>=0.5.3
+# only used by Chatterbox's demo apps: never install
+gradio ; python_version < "3"
