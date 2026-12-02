@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
+import soundfile as sf
 
 from . import __version__
 from .audio import (SAMPLE_RATE, build_m4b, encode_chapter_aac, fade_edges, find_ffmpeg, fmt_hms, normalize_level,
@@ -110,6 +111,8 @@ class Converter:
         self.engine = engine or KokoroEngine(options.device)
         self.total_chars = 0
         self.done_chars = 0
+        self._reused_chars = 0         # part of done_chars that came from an earlier run
+        self._passages: Optional[Path] = None
         self._t0 = 0.0
         self._encode_lock = threading.Lock()
         self._encoded = 0
@@ -124,8 +127,9 @@ class Converter:
         frac = (self.done_chars / self.total_chars) if self.total_chars else 0.0
         elapsed = time.time() - self._t0
         eta = ""
-        if frac > 0.02 and elapsed > 5:
-            remaining = elapsed / frac - elapsed
+        fresh = self.done_chars - self._reused_chars
+        if fresh > 0.02 * self.total_chars and elapsed > 5:
+            remaining = elapsed * max(0, self.total_chars - self.done_chars) / fresh
             eta = f"  (ETA {fmt_hms(remaining)})"
         self._progress(frac * 0.90, msg + eta)
 
@@ -140,10 +144,12 @@ class Converter:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         work_dir = Path(opt.work_dir) if opt.work_dir else out_path.parent / (out_path.stem + "_work")
         work_dir.mkdir(parents=True, exist_ok=True)
+        self._passages = work_dir / "passages"
+        self._passages.mkdir(exist_ok=True)
         self._t0 = time.time()
 
         self.total_chars = sum(ch.chars + len(ch.title) for ch in self.chapters)
-        self.done_chars = 0
+        self.done_chars = self._reused_chars = 0
         voice = opt.voice
         if not voice and isinstance(self.engine, KokoroEngine):
             voice = default_voice(opt.lang)
@@ -175,7 +181,9 @@ class Converter:
                 wav = base.with_suffix(".wav")
                 if m4a.exists() and m4a.stat().st_size > 500:
                     self._log(f"[{n}/{len(jobs)}] {title}: reusing cached audio")
-                    self.done_chars += (ch.chars + len(ch.title)) if ch else 0
+                    reused = (ch.chars + len(ch.title)) if ch else 0
+                    self.done_chars += reused
+                    self._reused_chars += reused
                     self._chapter_cb(idx, "cached")
                     with self._encode_lock:
                         self._encoded += 1
@@ -184,6 +192,7 @@ class Converter:
                     continue
 
                 t_ch = time.time()
+                reused_before = self._reused_chars
                 self._chapter_cb(idx, "synth")
                 if ch is None:
                     self._log(f"[{n}/{len(jobs)}] Opening credits: " + " / ".join(
@@ -200,6 +209,9 @@ class Converter:
                     tmp.replace(wav)
                 dur = audio.size / SAMPLE_RATE
                 spent = time.time() - t_ch
+                if ch is not None and self._reused_chars > reused_before:
+                    pct = 100 * (self._reused_chars - reused_before) / max(1, ch.chars)
+                    self._log(f"    {min(pct, 100):.0f}% of this chapter was reused from an earlier run")
                 self._log(f"    {dur / 60:.1f} min of audio in {spent:.0f}s ({dur / max(spent, 0.01):.1f}x realtime)")
                 items.append((idx, title, m4a, dur))
                 self._chapter_cb(idx, "encode")
@@ -268,9 +280,26 @@ class Converter:
                 pass
 
     # ------------------------------------------------------------------
-    def _synth(self, text: str, voice: str) -> np.ndarray:
-        """Synthesize one chunk with graceful degradation on failure."""
+    def _passage_file(self, text: str, voice: str) -> Optional[Path]:
+        """Where the audio of one passage is kept, so that an interrupted chapter can be resumed."""
+        if self._passages is None:
+            return None
         opt = self.opt
+        # engine_key already identifies a cloned voice by content, so its path does not matter
+        key = repr((opt.engine_key or voice, opt.lang, opt.speed, __version__, text))
+        return self._passages / (hashlib.sha1(key.encode("utf-8")).hexdigest()[:20] + ".flac")
+
+    def _synth(self, text: str, voice: str) -> np.ndarray:
+        """Synthesize one chunk (or reuse it) with graceful degradation on failure."""
+        opt = self.opt
+        saved = self._passage_file(text, voice)
+        if saved and saved.exists():
+            try:
+                a, _ = sf.read(str(saved), dtype="float32")
+                self._reused_chars += len(text)
+                return a
+            except Exception as e:
+                log.warning("cannot read %s (%s), synthesizing again", saved, e)
         try:
             a = self.engine.synthesize(text, voice, opt.lang, opt.speed)
         except Exception as e:  # e.g. OOM or G2P hiccup: split and retry
@@ -282,7 +311,12 @@ class Converter:
             left = self._synth(text[:mid].strip(), voice)
             right = self._synth(text[mid:].strip(), voice)
             return np.concatenate([left, silence(opt.pause_chunk), right]) if left.size or right.size else left
-        return fade_edges(trim_silence(a))
+        a = fade_edges(trim_silence(a))
+        if saved and a.size:
+            tmp = saved.with_suffix(".part")
+            sf.write(str(tmp), a, SAMPLE_RATE, format="FLAC", subtype="PCM_16")
+            tmp.replace(saved)
+        return a
 
     def _synthesize_credits(self, voice: str) -> np.ndarray:
         """Opening credits like a professional audiobook: title, subtitle, 'written by' authors."""

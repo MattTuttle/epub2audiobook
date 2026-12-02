@@ -160,6 +160,11 @@ Android: any audiobook player that reads M4B (Smart AudioBook Player, Voice, Lis
 .venv\Scripts\python.exe -m epub2audiobook book.epub --help
 ```
 
+### Interrupted conversions
+
+Every finished passage is saved in `<output>_work`, so running the same command again continues where it
+stopped, even in the middle of a chapter. The folder is deleted when the book is finished, unless you pass `--keep`.
+
 ### Chatterbox (command line only)
 
 [Chatterbox](https://github.com/resemble-ai/chatterbox) is an optional second engine: more expressive
