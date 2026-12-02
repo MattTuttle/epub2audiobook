@@ -26,6 +26,20 @@ def load_rules(path: Path = PRONUNCIATIONS_FILE) -> dict[str, str]:
     return parse_rules(path.read_text(encoding="utf-8").splitlines()) if path.is_file() else {}
 
 
+def load_text(path: Path = PRONUNCIATIONS_FILE) -> str:
+    """The file as written, for editing; a commented example if there is none yet."""
+    if path.is_file():
+        return path.read_text(encoding="utf-8")
+    return "# written = spoken (whole words, any capitalisation), for example:\n# Wyrd = Weird\n"
+
+
+def save_text(text: str, path: Path = PRONUNCIATIONS_FILE) -> None:
+    """Raises ValueError, without saving, if a line is not a valid rule."""
+    parse_rules(text.splitlines())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text.rstrip("\n") + "\n", encoding="utf-8")
+
+
 def respell(text: str, rules: dict[str, str]) -> str:
     """Replace whole words, in any capitalisation. Expects text that went through normalize_text."""
     if not rules:

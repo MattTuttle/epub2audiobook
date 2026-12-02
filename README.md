@@ -120,13 +120,16 @@ Remove it with `uv tool uninstall epub2audiobook`.
 2. Review the ticked sections. The *Type* column shows why something is skipped by default
    (`toc`, `endnotes`, `index`, …). *Smart selection* restores the defaults. Double-click a section
    (or *Show extracted text…*) to see the exact narration text.
-3. Choose **Language** (auto-detected), **Voice** (ordered by quality, letter grades from the Kokoro
+3. Choose the **Engine**: Kokoro, or [Chatterbox](#chatterbox) if it is installed. Chatterbox shows its own
+   controls and an **Add a voice…** button, which saves a clip of a recording as a voice to clone.
+   Then choose **Language** (auto-detected), **Voice** (ordered by quality, letter grades from the Kokoro
    authors), **Speed**, **Device** (Auto uses the GPU when available) and **AAC bitrate**
    (64k is plenty for speech; 128k roughly doubles the file size).
-4. **Preview voice** plays a sample from the selected section.
+4. **Preview voice** plays a sample from the selected section. If a word sounds wrong, respell it under
+   **Pronunciations…**
 5. **Convert to M4B.** The status line shows progress and ETA, the *Status* column tracks each
-   chapter (synthesizing → encoding → done), and the log shows details. *Cancel* keeps the finished
-   chapters so the next run resumes.
+   chapter (synthesizing → encoding → done), and the log shows details. *Cancel* keeps everything
+   finished so far, so the next run with the same settings continues there.
 6. When finished, **Test in player** opens the M4B in the built-in player. Its *Checks* line confirms
    chapters, cover, tags and the Apple audiobook flag.
 
@@ -160,19 +163,19 @@ Android: any audiobook player that reads M4B (Smart AudioBook Player, Voice, Lis
 .venv\Scripts\python.exe -m epub2audiobook book.epub --help
 ```
 
-### Fixing pronunciations (command line only)
+### Fixing pronunciations
 
 Respell a word the way it should sound: `--say Wyrd=Weird`. For words that come up in many books, put one
-`written = spoken` per line in `~/.epub2audiobook/pronunciations.txt`. Whole words match in any
+`written = spoken` per line in `~/.epub2audiobook/pronunciations.txt` (*Pronunciations…* in the GUI edits this file). Whole words match in any
 capitalisation; the chapter names in the finished file keep the original spelling.
 
 ### Interrupted conversions
 
 Every finished passage is saved in `<output>_work`, so running the same command again continues where it
 stopped, even in the middle of a chapter. After a pronunciation change only the affected passages are made
-again. The folder is deleted when the book is finished, unless you pass `--keep`.
+again. The folder is deleted when the book is finished, unless you pass `--keep` (*Keep work files when finished* in the GUI).
 
-### Chatterbox (command line only)
+### Chatterbox
 
 [Chatterbox](https://github.com/resemble-ai/chatterbox) is an optional second engine: more expressive
 than Kokoro and able to clone a voice from a short recording, but English only and far slower. Add it

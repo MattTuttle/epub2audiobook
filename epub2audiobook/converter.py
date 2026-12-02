@@ -409,13 +409,14 @@ def _duration_of(m4a: Path, wav: Path) -> float:
         return 0.0
 
 
-def preview_audio(book_lang: str, voice: str, text: str, speed: float = 1.0, engine: Optional[KokoroEngine] = None,
-                  max_chars: int = 350) -> np.ndarray:
+def preview_audio(book_lang: str, voice: str, text: str, speed: float = 1.0,
+                  engine: Optional[KokoroEngine | ChatterboxEngine] = None, max_chars: int = 350,
+                  pronunciations: Optional[dict[str, str]] = None) -> np.ndarray:
     """Synthesize a short sample (used by the GUI preview)."""
     engine = engine or KokoroEngine("auto")
     parts: list[np.ndarray] = []
     for chunk in chunk_paragraph(normalize_text(text, book_lang), book_lang, max_chars)[:3]:
-        a = engine.synthesize(chunk, voice, book_lang, speed)
+        a = engine.synthesize(respell(chunk, pronunciations or {}), voice, book_lang, speed)
         if a.size:
             parts += [fade_edges(trim_silence(a)), silence(0.15)]
     if not parts:

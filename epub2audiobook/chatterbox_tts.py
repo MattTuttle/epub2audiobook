@@ -5,7 +5,10 @@ narrator that ships with the model.
 """
 from __future__ import annotations
 
+import gc
+import hashlib
 import importlib
+import importlib.util
 import logging
 import re
 import subprocess
@@ -18,12 +21,14 @@ import numpy as np
 
 from .audio import SAMPLE_RATE, find_ffmpeg, trim_silence, wav_duration
 from .tts import resolve_device
+from .voices import LANGUAGES
 
 log = logging.getLogger(__name__)
 
 INSTALL_HINT = "uv pip install --python .venv chatterbox-tts==0.1.7 --override chatterbox-overrides.txt"
 MAX_CHARS = 300      # longer chunks make the model drift
 _ATTEMPTS = 3
+DEFAULTS = {"exaggeration": 0.5, "cfg_weight": 0.5, "temperature": 0.8}
 VOICES_DIR = Path.home() / ".epub2audiobook" / "voices"
 
 
@@ -63,6 +68,23 @@ def save_voice(name: str, recording: str | Path, start: str = "0", seconds: floa
     return dst
 
 
+def problem(lang: str) -> Optional[str]:
+    """Why Chatterbox cannot narrate a book in `lang` (Kokoro code) here, or None if it can."""
+    if lang not in {"a", "b"}:
+        return f"Chatterbox only narrates English here, not {LANGUAGES[lang]}; use Kokoro."
+    if importlib.util.find_spec("chatterbox") is None:
+        return f"Chatterbox is not installed. Run:\n  {INSTALL_HINT}"
+    return None
+
+
+def convert_options(engine: str, voice: str, settings: dict[str, float]) -> dict:
+    """ConvertOptions fields for Chatterbox. The GUI and the command line share them, so that either can
+    resume what the other started. `settings` are the DEFAULTS that were changed."""
+    # the recording's content, so that replacing the file does not reuse chapters in the old voice
+    clip = hashlib.sha1(Path(voice).read_bytes()).hexdigest() if voice else ""
+    return {"voice": voice, "max_chars": MAX_CHARS, "engine_key": repr((engine, sorted(settings.items()), clip))}
+
+
 def _silence_library() -> None:
     """Chatterbox prints and draws a tqdm bar for every chunk, which would drown our own progress line."""
     warnings.filterwarnings("ignore", category=FutureWarning)
@@ -97,18 +119,20 @@ def change_tempo(a: np.ndarray, speed: float) -> np.ndarray:
 class ChatterboxEngine:
     """Thread-safe (serialised) text-to-speech using Chatterbox or Chatterbox Turbo."""
 
-    def __init__(self, device: Optional[str] = "auto", turbo: bool = False, exaggeration: float = 0.5,
-                 cfg_weight: float = 0.5, temperature: float = 0.8):
+    def __init__(self, device: Optional[str] = "auto", turbo: bool = False, **settings: float):
         self.name = "Chatterbox Turbo" if turbo else "Chatterbox"
         self.device = resolve_device(device)
         self.turbo = turbo
-        self._gen_args = {"temperature": temperature}
-        if not turbo:  # Turbo has neither control
-            self._gen_args.update(exaggeration=exaggeration, cfg_weight=cfg_weight)
+        self.configure(**settings)
         self._model = None
         self._builtin_conds = None
         self._voice = ""
         self._lock = threading.Lock()
+
+    def configure(self, **settings: float) -> None:
+        """Set the sampling controls (see DEFAULTS); whatever is left out goes back to its default."""
+        args = {**DEFAULTS, **settings}
+        self._gen_args = {"temperature": args["temperature"]} if self.turbo else args   # Turbo has only that one
 
     def _prepare(self, voice: str) -> None:
         """Load the model if needed and condition it on `voice`. Call with the lock held."""
@@ -161,6 +185,7 @@ class ChatterboxEngine:
         with self._lock:
             self._model = self._builtin_conds = None
             self._voice = ""
+        gc.collect()  # the model is part of reference cycles; without this its GPU memory stays in use
         import torch
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

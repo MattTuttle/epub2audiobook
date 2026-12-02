@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
-import importlib.util
 import sys
 import threading
 from pathlib import Path
 
-from .chatterbox_tts import (INSTALL_HINT, MAX_CHARS as CHATTERBOX_MAX_CHARS, VOICES_DIR, ChatterboxEngine,
-                             find_voice, save_voice, saved_voices)
+from . import chatterbox_tts
+from .chatterbox_tts import VOICES_DIR, ChatterboxEngine, find_voice, save_voice, saved_voices
 from .converter import CancelledError, ConvertOptions, Converter
 from .epub_parser import detect_language_from_text, load_book
 from .pronounce import PRONUNCIATIONS_FILE, load_rules, parse_rules
@@ -143,26 +141,19 @@ def main(argv=None):
         return 2
 
     engine = None  # Converter's default: Kokoro
-    engine_opts = {}
     if args.engine == "kokoro":
-        voice = args.voice or default_voice(lang)
+        engine_opts = {"voice": args.voice or default_voice(lang)}
     else:
-        if lang not in {"a", "b"}:
-            print(f"Chatterbox only narrates English here, not {LANGUAGES[lang]}; use --engine kokoro.", file=sys.stderr)
-            return 2
-        if importlib.util.find_spec("chatterbox") is None:
-            print(f"Chatterbox is not installed. Run:\n  {INSTALL_HINT}", file=sys.stderr)
+        if why := chatterbox_tts.problem(lang):
+            print(why, file=sys.stderr)
             return 2
         voice = str(find_voice(args.voice)) if args.voice else ""
         settings = {k: v for k, v in (("exaggeration", args.exaggeration), ("cfg_weight", args.cfg_weight),
                                       ("temperature", args.temperature)) if v is not None}
         engine = ChatterboxEngine(args.device, turbo=args.engine == "chatterbox-turbo", **settings)
-        # the recording's content, so that replacing the file does not reuse chapters in the old voice
-        clip = hashlib.sha1(Path(voice).read_bytes()).hexdigest() if voice else ""
-        engine_opts = {"max_chars": CHATTERBOX_MAX_CHARS,
-                       "engine_key": repr((args.engine, sorted(settings.items()), clip))}
+        engine_opts = chatterbox_tts.convert_options(args.engine, voice, settings)
     out = args.output or str(Path(args.epub).with_suffix(".m4b"))
-    opts = ConvertOptions(output_path=out, voice=voice, lang=lang, speed=args.speed, device=args.device,
+    opts = ConvertOptions(output_path=out, lang=lang, speed=args.speed, device=args.device,
                           bitrate=args.bitrate, read_titles=not args.no_titles, read_credits=not args.no_credits,
                           keep_work_files=args.keep,
                           work_dir=args.work_dir, pronunciations=pronunciations, **engine_opts)

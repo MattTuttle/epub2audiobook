@@ -13,17 +13,28 @@ from typing import Optional
 import wx
 import wx.adv
 
-from . import __version__
+from . import __version__, chatterbox_tts
 from .audio import find_ffmpeg, open_in_explorer, write_wav
+from .chatterbox_tts import ChatterboxEngine, find_voice, save_voice, saved_voices
 from .converter import CancelledError, ConvertOptions, Converter, preview_audio
 from .epub_parser import Book, Chapter, detect_language_from_text, load_book
 from .player import PlayerFrame
+from .pronounce import load_rules, load_text, save_text
 from .tts import KokoroEngine, device_description
 from .voices import LANGUAGES, VOICES, default_voice, iso_to_kokoro
 
 SETTINGS_FILE = Path.home() / ".epub2audiobook.json"
 WORDS_PER_MIN = 155  # Kokoro at speed 1.0, roughly
 LEFT_COL_DIP = 300   # width of the left (book + narration) column in DIP
+
+ENGINES = {"kokoro": "Kokoro (fast)", "chatterbox": "Chatterbox (slow)",
+           "chatterbox-turbo": "Chatterbox Turbo"}
+# Chatterbox sampling controls: key -> (label, min, max, tooltip)
+CB_CONTROLS = {
+    "exaggeration": ("Expressive:", 0.25, 2.0, "How expressive the reading is. Lower is calmer (default 0.5)."),
+    "cfg_weight": ("Pacing:", 0.0, 1.0, "Lower is slower paced (default 0.5)."),
+    "temperature": ("Randomness:", 0.05, 2.0, "How much the delivery varies between sentences (default 0.8)."),
+}
 
 STATUS_TEXT = {"synth": "synthesizing…", "encode": "encoding…", "done": "✓ done", "cached": "✓ cached"}
 
@@ -79,13 +90,82 @@ class TextPreviewDialog(wx.Dialog):
         self.SetSizer(s)
 
 
+class AddVoiceDialog(wx.Dialog):
+    """Save a clip of a recording as a voice that Chatterbox can clone."""
+
+    def __init__(self, parent):
+        super().__init__(parent, title="Add a voice")
+        d = self.FromDIP
+        self.saved_name: Optional[str] = None
+        s = wx.BoxSizer(wx.VERTICAL)
+        s.Add(wx.StaticText(self, label="Pick 10-30 seconds where only one person speaks, without music or applause.\n"
+                                        "The first 6-15 seconds set the delivery. Clone only people who agreed to it."),
+              0, wx.ALL, d(10))
+        g = wx.FlexGridSizer(0, 2, d(6), d(8))
+        g.AddGrowableCol(1, 1)
+
+        def row(label, ctrl):
+            g.Add(wx.StaticText(self, label=label), 0, wx.ALIGN_CENTER_VERTICAL)
+            g.Add(ctrl, 1, wx.EXPAND)
+            return ctrl
+        self.recording = row("Recording:", wx.FilePickerCtrl(
+            self, message="Choose a recording", style=wx.FLP_OPEN | wx.FLP_FILE_MUST_EXIST | wx.FLP_USE_TEXTCTRL,
+            wildcard="Audio and video|*.wav;*.flac;*.mp3;*.m4a;*.m4b;*.ogg;*.opus;*.mp4;*.mkv;*.webm|All files|*"))
+        self.voice_name = row("Voice name:", wx.TextCtrl(self))
+        self.start = row("Start at (sec or mm:ss):", wx.TextCtrl(self, value="0"))
+        self.length = row("Length (sec):", wx.SpinCtrl(self, min=6, max=60, initial=30))
+        self.recording.SetMinSize(d(wx.Size(380, -1)))
+        s.Add(g, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, d(10))
+        s.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.EXPAND | wx.ALL, d(10))
+        self.SetSizerAndFit(s)
+        self.Bind(wx.EVT_BUTTON, self._on_ok, id=wx.ID_OK)
+
+    def _on_ok(self, evt):
+        name, recording = self.voice_name.GetValue().strip(), self.recording.GetPath()
+        try:
+            if not os.path.isfile(recording):
+                raise ValueError("choose a recording first")
+            save_voice(name, recording, self.start.GetValue().strip() or "0", self.length.GetValue())
+        except (ValueError, OSError) as e:
+            wx.MessageBox(f"The voice was not saved: {e}", "Add a voice", wx.ICON_ERROR, self)
+            return
+        self.saved_name = name
+        evt.Skip()
+
+
+class PronunciationsDialog(wx.Dialog):
+    """Edit the pronunciations file, which the command line uses too."""
+
+    def __init__(self, parent):
+        super().__init__(parent, title="Pronunciations", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        d = self.FromDIP
+        s = wx.BoxSizer(wx.VERTICAL)
+        s.Add(wx.StaticText(self, label="Respell words the way they should sound, one per line: Wyrd = Weird\n"
+                                        "This applies to every book and every engine."), 0, wx.ALL, d(10))
+        self.text = wx.TextCtrl(self, value=load_text(), style=wx.TE_MULTILINE, size=d(wx.Size(460, 280)))
+        self.text.SetFont(wx.Font(wx.FontInfo(11).Family(wx.FONTFAMILY_TELETYPE)))
+        s.Add(self.text, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, d(10))
+        s.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.EXPAND | wx.ALL, d(10))
+        self.SetSizerAndFit(s)
+        self.Bind(wx.EVT_BUTTON, self._on_save, id=wx.ID_OK)
+
+    def _on_save(self, _):
+        try:
+            save_text(self.text.GetValue())
+        except (ValueError, OSError) as e:
+            wx.MessageBox(f"Not saved: {e}", "Pronunciations", wx.ICON_ERROR, self)
+            return
+        self.EndModal(wx.ID_OK)
+
+
 class MainFrame(wx.Frame):
     def __init__(self):
-        super().__init__(None, title=f"EPUB → Audiobook (Kokoro TTS) v{__version__}")
+        super().__init__(None, title=f"EPUB → Audiobook v{__version__}")
         self.SetSize(self.FromDIP(wx.Size(1240, 860)))
         self.SetMinSize(self.FromDIP(wx.Size(1000, 700)))
         self.book: Optional[Book] = None
-        self.engine: Optional[KokoroEngine] = None
+        self.engine: Optional[KokoroEngine | ChatterboxEngine] = None
+        self._engine_spec: Optional[tuple[str, str]] = None   # (engine, device) that self.engine was made for
         self.worker: Optional[threading.Thread] = None
         self.cancel_event = threading.Event()
         self.settings = load_settings()
@@ -147,6 +227,12 @@ class MainFrame(wx.Frame):
         sb = set_sz.GetStaticBox()
         g = wx.FlexGridSizer(0, 2, d(6), d(6))
         g.AddGrowableCol(1, 1)
+        g.Add(wx.StaticText(sb, label="Engine:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self.engine_choice = wx.Choice(sb, choices=list(ENGINES.values()))
+        self._engine_ids = list(ENGINES)
+        engine = self.settings.get("engine", "kokoro")
+        self.engine_choice.SetSelection(self._engine_ids.index(engine) if engine in ENGINES else 0)
+        g.Add(self.engine_choice, 1, wx.EXPAND)
         g.Add(wx.StaticText(sb, label="Language:"), 0, wx.ALIGN_CENTER_VERTICAL)
         self.lang_choice = wx.Choice(sb, choices=list(LANGUAGES.values()))
         self._lang_codes = list(LANGUAGES.keys())
@@ -154,6 +240,21 @@ class MainFrame(wx.Frame):
         g.Add(wx.StaticText(sb, label="Voice:"), 0, wx.ALIGN_CENTER_VERTICAL)
         self.voice_choice = wx.Choice(sb, choices=[])
         g.Add(self.voice_choice, 1, wx.EXPAND)
+        self.btn_add_voice = wx.Button(sb, label="Add a voice…")
+        self._add_voice_gap = wx.StaticText(sb, label="")
+        g.Add(self._add_voice_gap, 0)
+        g.Add(self.btn_add_voice, 1, wx.EXPAND)
+        self.cb_controls: dict[str, tuple[wx.StaticText, wx.SpinCtrlDouble]] = {}
+        for key, (label, lo, hi, tip) in CB_CONTROLS.items():
+            lbl = wx.StaticText(sb, label=label)
+            spin = wx.SpinCtrlDouble(sb, min=lo, max=hi, inc=0.05,
+                                     initial=float(self.settings.get(key, chatterbox_tts.DEFAULTS[key])))
+            spin.SetDigits(2)
+            lbl.SetToolTip(tip)
+            spin.SetToolTip(tip)
+            g.Add(lbl, 0, wx.ALIGN_CENTER_VERTICAL)
+            g.Add(spin, 0)
+            self.cb_controls[key] = (lbl, spin)
         g.Add(wx.StaticText(sb, label="Speed:"), 0, wx.ALIGN_CENTER_VERTICAL)
         self.speed = wx.SpinCtrlDouble(sb, min=0.6, max=1.5, inc=0.05, initial=float(self.settings.get("speed", 1.0)))
         self.speed.SetDigits(2)
@@ -166,17 +267,20 @@ class MainFrame(wx.Frame):
         self.bitrate_choice = wx.Choice(sb, choices=["48k", "64k", "96k", "128k"])
         self.bitrate_choice.SetStringSelection(self.settings.get("bitrate", "64k"))
         g.Add(self.bitrate_choice, 1, wx.EXPAND)
-        for c in (self.lang_choice, self.voice_choice, self.device_choice, self.bitrate_choice):
+        for c in (self.engine_choice, self.lang_choice, self.voice_choice, self.device_choice, self.bitrate_choice):
             c.SetMinSize(d(wx.Size(120, -1)))   # sizer uses this instead of the (wide) best size; EXPAND fills the column
         set_sz.Add(g, 0, wx.EXPAND | wx.ALL, d(4))
         self.chk_credits = wx.CheckBox(sb, label="Read opening credits (title, subtitle, author)")
         self.chk_credits.SetValue(self.settings.get("read_credits", True))
         self.chk_titles = wx.CheckBox(sb, label="Announce chapter titles")
         self.chk_titles.SetValue(self.settings.get("read_titles", True))
-        self.chk_keep = wx.CheckBox(sb, label="Keep per-chapter work files (resume)")
+        self.chk_keep = wx.CheckBox(sb, label="Keep work files when finished")
+        self.chk_keep.SetToolTip("Then, after a pronunciation is fixed, converting again only redoes the passages with that word.")
         self.chk_keep.SetValue(self.settings.get("keep_work_files", False))
         for c in (self.chk_credits, self.chk_titles, self.chk_keep):
             set_sz.Add(c, 0, wx.LEFT | wx.RIGHT | wx.TOP, d(4))
+        self.btn_pronounce = wx.Button(sb, label="Pronunciations…")
+        set_sz.Add(self.btn_pronounce, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, d(4))
         prow = wx.BoxSizer(wx.HORIZONTAL)
         self.btn_preview = wx.Button(sb, label="▶ Preview voice")
         self.btn_stop_preview = wx.Button(sb, label="■", size=d(wx.Size(36, -1)))
@@ -233,6 +337,9 @@ class MainFrame(wx.Frame):
         panel.SetSizer(root)
 
         # events
+        self.engine_choice.Bind(wx.EVT_CHOICE, self.on_engine_changed)
+        self.btn_add_voice.Bind(wx.EVT_BUTTON, self.on_add_voice)
+        self.btn_pronounce.Bind(wx.EVT_BUTTON, self.on_pronunciations)
         self.lang_choice.Bind(wx.EVT_CHOICE, self.on_lang_changed)
         self.btn_all.Bind(wx.EVT_BUTTON, lambda e: self._set_all(True))
         self.btn_none.Bind(wx.EVT_BUTTON, lambda e: self._set_all(False))
@@ -250,6 +357,7 @@ class MainFrame(wx.Frame):
         self.left.Bind(wx.EVT_SIZE, self._on_left_size)
 
         self._set_lang(self.settings.get("lang", "a"), voice=self.settings.get("voice"))
+        self._show_engine_controls()
 
     # ------------------------------------------------------------------ helpers
     def _log(self, msg: str):
@@ -285,12 +393,83 @@ class MainFrame(wx.Frame):
         self._fill_voices(code, voice)
 
     def _fill_voices(self, code: str, voice: Optional[str] = None):
+        """`voice` is a Kokoro voice id; Chatterbox remembers its own voice, whatever the language."""
         self.voice_choice.Clear()
+        if self.current_engine() != "kokoro":
+            names = saved_voices()
+            self._voice_ids = [""] + names
+            self.voice_choice.Append("Built-in voice")
+            for name in names:
+                self.voice_choice.Append(name)
+            last = self.settings.get("chatterbox_voice", "")
+            self.voice_choice.SetSelection(self._voice_ids.index(last) if last in self._voice_ids else 0)
+            return
         self._voice_ids = [v for v, _ in VOICES[code]]
         for v, label in VOICES[code]:
             self.voice_choice.Append(f"{label}  [{v}]")
         sel = self._voice_ids.index(voice) if voice in self._voice_ids else 0
         self.voice_choice.SetSelection(sel)
+
+    def current_engine(self) -> str:
+        return self._engine_ids[max(0, self.engine_choice.GetSelection())]
+
+    def _chatterbox_settings(self) -> dict[str, float]:
+        """The sampling controls that apply to the current engine and differ from their default."""
+        out = {}
+        for key, (_, spin) in self.cb_controls.items():
+            value = round(spin.GetValue(), 2)
+            if value != chatterbox_tts.DEFAULTS[key] and self._control_applies(key):
+                out[key] = value
+        return out
+
+    def _control_applies(self, key: str) -> bool:
+        engine = self.current_engine()
+        return engine == "chatterbox" or (engine == "chatterbox-turbo" and key == "temperature")
+
+    def _show_engine_controls(self):
+        chatterbox = self.current_engine() != "kokoro"
+        self.btn_add_voice.Show(chatterbox)
+        self._add_voice_gap.Show(chatterbox)
+        for key, ctrls in self.cb_controls.items():
+            for c in ctrls:
+                c.Show(self._control_applies(key))
+        self.left.Layout()
+        self.left.FitInside()
+
+    def on_engine_changed(self, _):
+        self._fill_voices(self.current_lang(), self.settings.get(f"voice_{self.current_lang()}"))
+        self._show_engine_controls()
+
+    def on_add_voice(self, _):
+        with AddVoiceDialog(self) as dlg:
+            if dlg.ShowModal() == wx.ID_OK and dlg.saved_name:
+                self.settings["chatterbox_voice"] = dlg.saved_name
+                self._fill_voices(self.current_lang())
+                self._log(f"Saved voice '{dlg.saved_name}'. Use Preview voice to hear it.")
+
+    def on_pronunciations(self, _):
+        with PronunciationsDialog(self) as dlg:
+            dlg.ShowModal()
+
+    def _narration_options(self, title: str) -> Optional[dict]:
+        """ConvertOptions fields for the chosen engine, voice and pronunciations; None (after telling why) if
+        they cannot be used."""
+        engine, lang = self.current_engine(), self.current_lang()
+        try:
+            opts = {"lang": lang, "speed": float(self.speed.GetValue()), "device": self.current_device(),
+                    "pronunciations": load_rules()}
+            if engine == "kokoro":
+                return {**opts, "voice": self.current_voice()}
+            if why := chatterbox_tts.problem(lang):
+                raise ValueError(why)
+            name = self.current_voice()
+            path = find_voice(name) if name else None
+            if name and not path:
+                raise ValueError(f"The saved voice {name!r} no longer exists.")
+            return {**opts, **chatterbox_tts.convert_options(engine, str(path or ""), self._chatterbox_settings())}
+        except (ValueError, OSError) as e:
+            wx.MessageBox(str(e), title, wx.ICON_ERROR)
+            return None
 
     def current_lang(self) -> str:
         return self._lang_codes[max(0, self.lang_choice.GetSelection())]
@@ -305,12 +484,19 @@ class MainFrame(wx.Frame):
     def on_lang_changed(self, _):
         self._fill_voices(self.current_lang(), self.settings.get(f"voice_{self.current_lang()}"))
 
-    def _get_engine(self) -> KokoroEngine:
-        dev = self.current_device()
-        if self.engine is None or (dev != "auto" and self.engine.device != dev):
+    def _engine_request(self) -> tuple[str, str, dict[str, float]]:
+        """What _get_engine needs to know; call this in the GUI thread."""
+        return self.current_engine(), self.current_device(), self._chatterbox_settings()
+
+    def _get_engine(self, request: tuple[str, str, dict[str, float]]) -> KokoroEngine | ChatterboxEngine:
+        name, device, settings = request
+        if self.engine is None or self._engine_spec != (name, device):
             if self.engine is not None:
-                self.engine.release()
-            self.engine = KokoroEngine(dev)
+                self.engine.release()   # two models may not fit on the GPU together
+            self.engine = KokoroEngine(device) if name == "kokoro" else ChatterboxEngine(device, name == "chatterbox-turbo")
+            self._engine_spec = (name, device)
+        if isinstance(self.engine, ChatterboxEngine):
+            self.engine.configure(**settings)
         return self.engine
 
     def _selected_chapters(self) -> list[Chapter]:
@@ -349,7 +535,8 @@ class MainFrame(wx.Frame):
     def _busy(self, busy: bool):
         for w in (self.epub_picker, self.out_picker, self.btn_convert, self.btn_preview, self.btn_all, self.btn_none,
                   self.btn_smart, self.lang_choice, self.voice_choice, self.speed, self.device_choice, self.bitrate_choice,
-                  self.chk_titles, self.chk_credits, self.chk_keep):
+                  self.chk_titles, self.chk_credits, self.chk_keep, self.engine_choice, self.btn_add_voice,
+                  self.btn_pronounce, *(spin for _, spin in self.cb_controls.values())):
             w.Enable(not busy)
         self.btn_cancel.Enable(busy)
 
@@ -457,15 +644,19 @@ class MainFrame(wx.Frame):
         text = " ".join(b.text for b in ch.blocks if b.kind == "para")[:600] if ch else ""
         if not text:
             text = "This is a preview of the selected voice, reading a short sample so you can judge its tone and pacing."
-        lang, voice, speed = self.current_lang(), self.current_voice(), float(self.speed.GetValue())
+        opts = self._narration_options("Preview")
+        if opts is None:
+            return
+        request = self._engine_request()
         self._stop_preview()
         self._busy(True)
         self.btn_cancel.Disable()
-        self.lbl_status.SetLabel(f"Synthesizing preview with {voice}… (first run downloads the model)")
+        self.lbl_status.SetLabel(f"Synthesizing preview with {self.voice_choice.GetStringSelection()}… (first run downloads the model)")
 
         def work():
             try:
-                audio = preview_audio(lang, voice, text, speed, self._get_engine())
+                audio = preview_audio(opts["lang"], opts["voice"], text, opts["speed"], self._get_engine(request),
+                                      opts.get("max_chars", ConvertOptions.max_chars), opts["pronunciations"])
                 tmp = Path(tempfile.gettempdir()) / "epub2audiobook_preview.wav"
                 write_wav(tmp, audio)
                 wx.CallAfter(self._play_preview, tmp)
@@ -530,12 +721,20 @@ class MainFrame(wx.Frame):
             return
         if not out.lower().endswith(".m4b"):
             out += ".m4b"
+        narration = self._narration_options("Convert")
+        if narration is None:
+            return
+        request = self._engine_request()
         lang = self.current_lang()
-        opts = ConvertOptions(output_path=out, voice=self.current_voice(), lang=lang, speed=float(self.speed.GetValue()),
-                              device=self.current_device(), bitrate=self.bitrate_choice.GetStringSelection() or "64k",
+        opts = ConvertOptions(output_path=out, **narration, bitrate=self.bitrate_choice.GetStringSelection() or "64k",
                               read_titles=self.chk_titles.GetValue(), read_credits=self.chk_credits.GetValue(),
                               keep_work_files=self.chk_keep.GetValue())
-        self.settings.update({"lang": lang, "voice": opts.voice, f"voice_{lang}": opts.voice, "speed": opts.speed,
+        if request[0] == "kokoro":
+            self.settings.update({"voice": opts.voice, f"voice_{lang}": opts.voice})
+        else:
+            self.settings["chatterbox_voice"] = self.current_voice()
+            self.settings.update({k: round(spin.GetValue(), 2) for k, (_, spin) in self.cb_controls.items()})
+        self.settings.update({"engine": request[0], "lang": lang, "speed": opts.speed,
                               "device": opts.device, "bitrate": opts.bitrate, "read_titles": opts.read_titles,
                               "read_credits": opts.read_credits, "keep_work_files": opts.keep_work_files,
                               "last_out_dir": str(Path(out).parent)})
@@ -559,7 +758,7 @@ class MainFrame(wx.Frame):
 
         def work():
             try:
-                conv = Converter(self.book, chapters, opts, on_progress, on_log, self.cancel_event, self._get_engine(),
+                conv = Converter(self.book, chapters, opts, on_progress, on_log, self.cancel_event, self._get_engine(request),
                                  on_chapter=on_chapter)
                 result = conv.run()
                 wx.CallAfter(self._convert_done, result)
@@ -592,7 +791,7 @@ class MainFrame(wx.Frame):
 
     def _convert_cancelled(self):
         self._busy(False)
-        self.lbl_status.SetLabel("Cancelled. Chapter files already produced are kept in the work folder for resuming.")
+        self.lbl_status.SetLabel("Cancelled. Everything finished so far is kept; convert again with the same settings to continue.")
         self._log("Cancelled by user.")
 
     def _convert_failed(self, e: Exception):
