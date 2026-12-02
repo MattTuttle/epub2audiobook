@@ -22,8 +22,8 @@ import numpy as np
 import soundfile as sf
 
 from . import __version__
-from .audio import (SAMPLE_RATE, build_m4b, chime, encode_chapter_aac, fade_edges, find_ffmpeg, fmt_hms, normalize_level,
-                    prepare_cover, silence, trim_silence, write_wav)
+from .audio import (SAMPLE_RATE, build_m4b, chime, encode_chapter_aac, fade_edges, find_ffmpeg, fmt_hms,
+                    level_gain, normalize_level, prepare_cover, rms_of, silence, trim_silence, write_wav_parts)
 from .chatterbox_tts import ChatterboxEngine
 from .epub_parser import Book, Chapter
 from .pronounce import respell
@@ -205,16 +205,16 @@ class Converter:
                     self._log(f"[{n}/{len(jobs)}] Opening credits: " + " / ".join(
                         x for x in (self.book.title, self.book.subtitle, self.book.author) if x))
                     self._progress(0.0, "Opening credits…")
-                    audio = self._synthesize_credits(voice)
+                    parts = self._synthesize_credits(voice)
                 else:
                     self._log(f"[{n}/{len(jobs)}] {title} ({ch.words} words)")
-                    audio = self._synthesize_chapter(ch, voice, n, len(jobs))
-                audio = normalize_level(audio, opt.target_rms_db)
+                    parts = self._synthesize_chapter(ch, voice, n, len(jobs))
                 if not (wav.exists() and wav.stat().st_size > 1000):
                     tmp = wav.with_suffix(".part.wav")
-                    write_wav(tmp, audio)
+                    write_wav_parts(tmp, parts, level_gain(parts, opt.target_rms_db))
                     tmp.replace(wav)
-                dur = audio.size / SAMPLE_RATE
+                dur = sum(p.size for p in parts) / SAMPLE_RATE
+                del parts
                 spent = time.time() - t_ch
                 if ch is not None and self._reused_chars > reused_before:
                     pct = 100 * (self._reused_chars - reused_before) / max(1, ch.chars)
@@ -335,7 +335,7 @@ class Converter:
             tmp.replace(saved)
         return a
 
-    def _synthesize_credits(self, voice: str) -> np.ndarray:
+    def _synthesize_credits(self, voice: str) -> list[np.ndarray]:
         """Opening credits like a professional audiobook: title, subtitle, 'written by' authors."""
         lang = self.opt.lang
         parts: list[np.ndarray] = [silence(0.8)]
@@ -349,9 +349,9 @@ class Converter:
             a = self._say(line, voice)
             if a.size:
                 parts += [a, silence(1.0 if i < len(lines) - 1 else 1.8)]
-        return np.concatenate(parts)
+        return parts
 
-    def _synthesize_chapter(self, ch: Chapter, voice: str, n: int, total: int) -> np.ndarray:
+    def _synthesize_chapter(self, ch: Chapter, voice: str, n: int, total: int) -> list[np.ndarray]:
         opt = self.opt
         parts: list[np.ndarray] = [silence(opt.pause_chapter_start)]
         blocks = ch.blocks
@@ -403,11 +403,11 @@ class Converter:
                     chimes[len(parts)] = True
                     parts += [silence(0), silence(PAUSE_AFTER_NOTE)]
         if chimes:
-            loudness = float(np.sqrt(np.mean(np.square(np.concatenate(parts), dtype=np.float64))))
+            loudness = rms_of(parts)
             for i, closing in chimes.items():
                 parts[i] = chime(loudness, closing)
         parts.append(silence(opt.pause_chapter_end))
-        return np.concatenate(parts) if parts else silence(1.0)
+        return parts
 
 
 def _duration_of(m4a: Path, wav: Path) -> float:

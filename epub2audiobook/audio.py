@@ -56,18 +56,23 @@ def fade_edges(a: np.ndarray, sr: int = SAMPLE_RATE, ms: float = 8.0) -> np.ndar
     return a
 
 
-def normalize_level(a: np.ndarray, target_rms_db: float = -20.0, peak_db: float = -1.0) -> np.ndarray:
+def rms_of(parts: list[np.ndarray]) -> float:
+    """RMS of consecutive pieces of audio, without joining them: a chapter can be a whole book, hours long."""
+    total = sum(p.size for p in parts)
+    return float(np.sqrt(sum(float(np.sum(np.square(p, dtype=np.float64))) for p in parts) / total)) if total else 0.0
+
+
+def level_gain(parts: list[np.ndarray], target_rms_db: float = -20.0, peak_db: float = -1.0) -> float:
     """Gain to a target RMS, limited so peaks never exceed peak_db."""
-    if a.size == 0:
-        return a
-    rms = float(np.sqrt(np.mean(np.square(a, dtype=np.float64))))
+    rms = rms_of(parts)
     if rms < 1e-6:
-        return a
-    gain = (10 ** (target_rms_db / 20.0)) / rms
-    peak = float(np.max(np.abs(a)))
-    max_gain = (10 ** (peak_db / 20.0)) / max(peak, 1e-6)
-    gain = min(gain, max_gain)
-    return np.clip(a * gain, -1.0, 1.0).astype(np.float32)
+        return 1.0
+    peak = max(float(np.max(np.abs(p))) for p in parts if p.size)
+    return min((10 ** (target_rms_db / 20.0)) / rms, (10 ** (peak_db / 20.0)) / max(peak, 1e-6))
+
+
+def normalize_level(a: np.ndarray, target_rms_db: float = -20.0, peak_db: float = -1.0) -> np.ndarray:
+    return np.clip(a * level_gain([a], target_rms_db, peak_db), -1.0, 1.0).astype(np.float32)
 
 
 def chime(loudness: float, closing: bool = False, sr: int = SAMPLE_RATE) -> np.ndarray:
@@ -87,6 +92,13 @@ def chime(loudness: float, closing: bool = False, sr: int = SAMPLE_RATE) -> np.n
 
 def write_wav(path: str | Path, a: np.ndarray, sr: int = SAMPLE_RATE) -> None:
     sf.write(str(path), a, sr, subtype="PCM_16")
+
+
+def write_wav_parts(path: str | Path, parts: list[np.ndarray], gain: float = 1.0, sr: int = SAMPLE_RATE) -> None:
+    """Write consecutive pieces of audio to one file."""
+    with sf.SoundFile(str(path), "w", samplerate=sr, channels=1, subtype="PCM_16", format="WAV") as f:
+        for p in parts:
+            f.write(np.clip(p * gain, -1.0, 1.0).astype(np.float32))
 
 
 def wav_duration(path: str | Path) -> float:

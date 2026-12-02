@@ -167,12 +167,14 @@ class ChatterboxEngine:
         text = text.strip()
         if not any(c.isalnum() for c in text):  # the model babbles when given only punctuation
             return np.zeros(0, dtype=np.float32)
+        import torch
         best, best_err = np.zeros(0, dtype=np.float32), float("inf")
         with self._lock:
             self._prepare(voice)
             # Sampling occasionally cuts a chunk short or rambles on; the length gives that away.
             for _ in range(_ATTEMPTS):
-                a = self._model.generate(text, **self._gen_args).cpu().numpy().astype(np.float32).reshape(-1)
+                with torch.inference_mode():    # the watermark step tracks gradients, leaking 10 MB of RAM per passage
+                    a = self._model.generate(text, **self._gen_args).cpu().numpy().astype(np.float32).reshape(-1)
                 err = _length_error(text, trim_silence(a).size / SAMPLE_RATE)
                 if err < best_err:
                     best, best_err = a, err
