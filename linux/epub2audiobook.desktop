@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=epub2audiobook
+GenericName=Audiobook Maker
+Comment=Turn e-books into audiobooks
+Exec=epub2audiobook %f
+Icon=epub2audiobook
+Terminal=false
+StartupWMClass=epub2audiobook
+Categories=AudioVideo;Audio;
+Keywords=epub;audiobook;m4b;tts;narration;

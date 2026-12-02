@@ -114,7 +114,15 @@ uv tool install . --reinstall --python 3.12 --torch-backend cu128 --overrides ch
   --with "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl"
 ```
 
-Remove it with `uv tool uninstall epub2audiobook`.
+To add it to the applications menu (the full path is filled in because desktop sessions often do not have
+`~/.local/bin` in their `PATH`):
+
+```sh
+install -Dm644 linux/epub2audiobook.svg -t ~/.local/share/icons/hicolor/scalable/apps
+sed "s|^Exec=|Exec=$HOME/.local/bin/|" linux/epub2audiobook.desktop > ~/.local/share/applications/epub2audiobook.desktop
+```
+
+Remove it with `uv tool uninstall epub2audiobook`, and delete those two files.
 
 ## Using the GUI
 
@@ -230,6 +238,7 @@ watermark in everything it generates. Try one short section first (`-c 8`) to ju
 | `epub2audiobook/player.py` | built-in M4B test player (ffprobe/ffmpeg + sounddevice) |
 | `epub2audiobook/cli.py`, `app.py` | command-line interface and entry-point dispatcher |
 | `setup.ps1`, `run_gui.bat` | Windows setup and launcher |
+| `linux/` | desktop entry and icon |
 
 ## Troubleshooting
 
