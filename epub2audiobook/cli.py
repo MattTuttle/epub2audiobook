@@ -12,6 +12,7 @@ from .chatterbox_tts import (INSTALL_HINT, MAX_CHARS as CHATTERBOX_MAX_CHARS, VO
                              find_voice, save_voice, saved_voices)
 from .converter import CancelledError, ConvertOptions, Converter
 from .epub_parser import detect_language_from_text, load_book
+from .pronounce import PRONUNCIATIONS_FILE, load_rules, parse_rules
 from .voices import LANGUAGES, VOICES, default_voice, iso_to_kokoro
 
 
@@ -50,6 +51,9 @@ def main(argv=None):
                    "in seconds or as mm:ss (default: 0)")
     p.add_argument("--voice-length", metavar="SEC", type=float, default=30.0, help="with --save-voice: clip length (default: 30)")
     p.add_argument("-s", "--speed", type=float, default=1.0)
+    p.add_argument("--say", metavar="WRITTEN=SPOKEN", action="append", default=[],
+                   help="respell a word that is pronounced wrong, e.g. --say Wyrd=Weird (repeatable; "
+                   f"put words for every book in {PRONUNCIATIONS_FILE}, one per line)")
     p.add_argument("--exaggeration", type=float, help="chatterbox only: expressiveness, 0.25-2 (default: 0.5)")
     p.add_argument("--cfg-weight", type=float, help="chatterbox only: 0-1, lower is slower paced (default: 0.5)")
     p.add_argument("--temperature", type=float, help="chatterbox and chatterbox-turbo: randomness (default: 0.8)")
@@ -71,6 +75,11 @@ def main(argv=None):
             p.error(str(e))
         print(f"Saved {clip}\nListen to it, then use it with: -e chatterbox -v {args.save_voice}")
         return 0
+
+    try:
+        pronunciations = {**load_rules(), **parse_rules(args.say)}
+    except ValueError as e:
+        p.error(str(e))
 
     if args.engine != "chatterbox" and (args.exaggeration is not None or args.cfg_weight is not None):
         p.error("--exaggeration and --cfg-weight need --engine chatterbox")
@@ -156,7 +165,7 @@ def main(argv=None):
     opts = ConvertOptions(output_path=out, voice=voice, lang=lang, speed=args.speed, device=args.device,
                           bitrate=args.bitrate, read_titles=not args.no_titles, read_credits=not args.no_credits,
                           keep_work_files=args.keep,
-                          work_dir=args.work_dir, **engine_opts)
+                          work_dir=args.work_dir, pronunciations=pronunciations, **engine_opts)
 
     def on_progress(frac, msg):
         print(f"\r{frac * 100:5.1f}%  {msg:<70}", end="", flush=True)

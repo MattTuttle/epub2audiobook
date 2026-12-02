@@ -14,7 +14,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -26,6 +26,7 @@ from .audio import (SAMPLE_RATE, build_m4b, encode_chapter_aac, fade_edges, find
                     prepare_cover, silence, trim_silence, write_wav)
 from .chatterbox_tts import ChatterboxEngine
 from .epub_parser import Book, Chapter
+from .pronounce import respell
 from .textproc import chunk_paragraph, normalize_text
 from .tts import KokoroEngine
 from .voices import default_voice
@@ -80,10 +81,12 @@ class ConvertOptions:
     pause_chapter_end: float = 1.2
     target_rms_db: float = -20.0
     engine_key: str = ""           # whatever else shapes the audio (engine, its settings); "" = Kokoro
+    pronunciations: dict[str, str] = field(default_factory=dict)   # see pronounce.py
 
     def cache_key(self) -> str:
         d = asdict(self)
-        for k in ("output_path", "device", "bitrate", "keep_work_files", "work_dir", "encode_workers"):
+        for k in ("output_path", "device", "bitrate", "keep_work_files", "work_dir", "encode_workers",
+                  "pronunciations"):   # these only matter to the chapters that contain them, see _cache_key
             d.pop(k, None)
         if not self.engine_key:    # keep chapters cached before this field existed valid
             d.pop("engine_key")
@@ -260,8 +263,15 @@ class Converter:
         opt = self.opt
         if ch is None:
             payload = "credits" + self.book.title + self.book.subtitle + self.book.author
+            texts = [self.book.title, self.book.subtitle, self.book.author]
         else:
             payload = ch.title + "\x1e".join(b.kind + ":" + b.text for b in ch.blocks)
+            texts = [ch.title] + [b.text for b in ch.blocks]
+        if opt.pronunciations:
+            plain = [normalize_text(t, opt.lang) for t in texts]
+            spoken = [respell(t, opt.pronunciations) for t in plain]
+            if spoken != plain:
+                payload += "\x1d" + "\x1e".join(spoken)
         return hashlib.sha1((opt.cache_key() + voice + opt.bitrate + payload).encode("utf-8")).hexdigest()[:12]
 
     def _encode_job(self, idx: int, title: str, wav: Path, m4a: Path, dur: float) -> None:
@@ -280,6 +290,9 @@ class Converter:
                 pass
 
     # ------------------------------------------------------------------
+    def _say(self, text: str, voice: str) -> np.ndarray:
+        return self._synth(respell(text, self.opt.pronunciations), voice)
+
     def _passage_file(self, text: str, voice: str) -> Optional[Path]:
         """Where the audio of one passage is kept, so that an interrupted chapter can be resumed."""
         if self._passages is None:
@@ -329,7 +342,7 @@ class Converter:
             lines.append(credits_author_line(self.book.authors, lang))
         for i, line in enumerate(lines):
             self._check_cancel()
-            a = self._synth(line, voice)
+            a = self._say(line, voice)
             if a.size:
                 parts += [a, silence(1.0 if i < len(lines) - 1 else 1.8)]
         return np.concatenate(parts)
@@ -342,7 +355,7 @@ class Converter:
         first_is_heading = bool(blocks) and blocks[0].kind == "heading"
         if opt.read_titles and not first_is_heading and ch.title:
             self._check_cancel()
-            a = self._synth(normalize_text(ch.title, opt.lang, is_heading=True), voice)
+            a = self._say(normalize_text(ch.title, opt.lang, is_heading=True), voice)
             if a.size:
                 parts += [a, silence(opt.pause_heading)]
             self.done_chars += len(ch.title)
@@ -357,7 +370,7 @@ class Converter:
                 self.done_chars += len(b.text)
                 continue
             if b.kind == "heading":
-                a = self._synth(text, voice)
+                a = self._say(text, voice)
                 if a.size:
                     parts += [a, silence(opt.pause_heading)]
                 self.done_chars += len(b.text)
@@ -366,7 +379,7 @@ class Converter:
             chunks = chunk_paragraph(text, opt.lang, opt.max_chars)
             for ci, chunk in enumerate(chunks):
                 self._check_cancel()
-                a = self._synth(chunk, voice)
+                a = self._say(chunk, voice)
                 if a.size:
                     parts.append(a)
                     parts.append(silence(opt.pause_chunk if ci < len(chunks) - 1 else opt.pause_para))

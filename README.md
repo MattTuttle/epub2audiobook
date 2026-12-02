@@ -160,10 +160,17 @@ Android: any audiobook player that reads M4B (Smart AudioBook Player, Voice, Lis
 .venv\Scripts\python.exe -m epub2audiobook book.epub --help
 ```
 
+### Fixing pronunciations (command line only)
+
+Respell a word the way it should sound: `--say Wyrd=Weird`. For words that come up in many books, put one
+`written = spoken` per line in `~/.epub2audiobook/pronunciations.txt`. Whole words match in any
+capitalisation; the chapter names in the finished file keep the original spelling.
+
 ### Interrupted conversions
 
 Every finished passage is saved in `<output>_work`, so running the same command again continues where it
-stopped, even in the middle of a chapter. The folder is deleted when the book is finished, unless you pass `--keep`.
+stopped, even in the middle of a chapter. After a pronunciation change only the affected passages are made
+again. The folder is deleted when the book is finished, unless you pass `--keep`.
 
 ### Chatterbox (command line only)
 
@@ -202,6 +209,7 @@ watermark in everything it generates. Try one short section first (`-c 8`) to ju
 |---|---|
 | `epub2audiobook/epub_parser.py` | EPUB → chapters/blocks; section classification; note/page-number/header stripping |
 | `epub2audiobook/textproc.py` | text normalisation (note markers, typography, roman numerals) and sentence-aware chunking |
+| `epub2audiobook/pronounce.py` | respelling of mispronounced words |
 | `epub2audiobook/tts.py` | Kokoro engine wrapper (device selection, per-language pipelines) |
 | `epub2audiobook/chatterbox_tts.py` | optional Chatterbox engine wrapper (voice cloning, tempo, retry of bad takes) |
 | `epub2audiobook/audio.py` | silence trimming/pauses/levelling, per-chapter AAC encoding, M4B mux with chapters/cover, Apple audiobook tagging |
@@ -222,13 +230,12 @@ watermark in everything it generates. Try one short section first (`-c 8`) to ju
 - **First conversion is slow to start** — the Kokoro model and the voice files are being downloaded
   from Hugging Face. Set an `HF_TOKEN` environment variable for faster downloads (optional).
 - **Mispronounced names/words** — Kokoro uses a dictionary plus espeak-ng fallback. Speed changes do
-  not affect pronunciation; a pronunciation dictionary feature is on the roadmap.
+  not affect pronunciation; see "Fixing pronunciations" for respelling them.
 
 ## Roadmap / ideas
 
 - Kokoro voice blending (mix two voices into a custom one).
 - A second TTS engine for languages Kokoro lacks (German, Russian, Korean, …), e.g. Qwen3-TTS.
-- Per-book pronunciation dictionary.
 - Batch conversion of several EPUBs.
 
 ## Credits & license
