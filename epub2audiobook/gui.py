@@ -502,7 +502,10 @@ class MainFrame(wx.Frame):
     def _selected_chapters(self) -> list[Chapter]:
         if not self.book:
             return []
-        return [ch for i, ch in enumerate(self.book.chapters) if self.list.IsItemChecked(i)]
+        # While a book is being loaded, ticking a row gets us here before all rows exist, and asking the generic
+        # (Linux/macOS) list control about a missing row crashes the process.
+        rows = min(self.list.GetItemCount(), len(self.book.chapters))
+        return [self.book.chapters[i] for i in range(rows) if self.list.IsItemChecked(i)]
 
     def _set_all(self, value: bool):
         for i in range(self.list.GetItemCount()):
