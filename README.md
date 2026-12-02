@@ -101,6 +101,19 @@ index: CPU on Linux, Metal/CPU on macOS) and ffmpeg from Homebrew/apt. Launch wi
 `.venv/bin/python -m epub2audiobook`. espeak-ng is bundled by the `espeakng-loader` package, so no
 system install is needed.
 
+### As a command, without a project folder (Linux, uv)
+
+This puts `epub2audiobook` in `~/.local/bin`, with both engines. Run it in this folder, and again (it replaces
+the installed copy) after changing the code; the folder is not needed to run the command.
+
+```sh
+uv tool install . --reinstall --python 3.12 --torch-backend cu128 --overrides chatterbox-overrides.txt \
+  --with chatterbox-tts==0.1.7 --with "setuptools<81" \
+  --with "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl"
+```
+
+Remove it with `uv tool uninstall epub2audiobook`.
+
 ## Using the GUI
 
 1. **EPUB file** → pick your book. Cover, title, author, detected language and the section list appear.
