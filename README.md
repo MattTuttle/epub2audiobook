@@ -164,9 +164,17 @@ uv pip install --python .venv chatterbox-tts==0.1.7 --override chatterbox-overri
 .venv/bin/python -m epub2audiobook book.epub -e chatterbox --exaggeration 0.7 --cfg-weight 0.3
 ```
 
+To keep a voice, save a clip of it once and use it by name from then on, with either model:
+
+```sh
+.venv/bin/python -m epub2audiobook -v interview.flac --voice-start 12:30 --save-voice narrator
+.venv/bin/python -m epub2audiobook book.epub -e chatterbox-turbo -v narrator
+.venv/bin/python -m epub2audiobook -e chatterbox --voices       # list saved voices
+```
+
 Pick 10-30 seconds where only that person speaks, without music or applause. The models take the delivery from the
 first 6-15 seconds, so start on a good passage, and do not pass a whole programme to `-v`. Clone only people who agreed
-to it. The models
+to it. Saved clips are in `~/.epub2audiobook/voices`. The models
 (about 3-4 GB each) download on first use and need about 4 GB of VRAM. Chatterbox puts an inaudible
 watermark in everything it generates. Try one short section first (`-c 8`) to judge voice and speed.
 

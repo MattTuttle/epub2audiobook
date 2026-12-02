@@ -7,14 +7,16 @@ from __future__ import annotations
 
 import importlib
 import logging
+import re
 import subprocess
 import threading
 import warnings
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
-from .audio import SAMPLE_RATE, find_ffmpeg, trim_silence
+from .audio import SAMPLE_RATE, find_ffmpeg, trim_silence, wav_duration
 from .tts import resolve_device
 
 log = logging.getLogger(__name__)
@@ -22,6 +24,43 @@ log = logging.getLogger(__name__)
 INSTALL_HINT = "uv pip install --python .venv chatterbox-tts==0.1.7 --override chatterbox-overrides.txt"
 MAX_CHARS = 300      # longer chunks make the model drift
 _ATTEMPTS = 3
+VOICES_DIR = Path.home() / ".epub2audiobook" / "voices"
+
+
+def saved_voices() -> list[str]:
+    return sorted(p.stem for p in VOICES_DIR.glob("*.wav"))
+
+
+def find_voice(voice: str) -> Optional[Path]:
+    """The recording for `voice`: a path to an audio file, or the name of a saved voice."""
+    for p in (Path(voice), VOICES_DIR / f"{voice}.wav"):
+        if p.is_file():
+            return p
+    return None
+
+
+def save_voice(name: str, recording: str | Path, start: str = "0", seconds: float = 30.0) -> Path:
+    """Cut a short clip out of `recording` and keep it under `name`. Works for both Chatterbox models."""
+    if not re.fullmatch(r"[\w-]+", name):
+        raise ValueError("a voice name can only contain letters, digits, - and _")
+    dst = VOICES_DIR / f"{name}.wav"
+    if dst.exists():
+        raise ValueError(f"voice {name!r} already exists; delete {dst} to replace it")
+    VOICES_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(".part")
+    try:
+        r = subprocess.run([find_ffmpeg() or "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", start,
+                            "-t", str(seconds), "-i", str(recording), "-vn", "-ac", "1", "-c:a", "pcm_s16le",
+                            "-f", "wav", str(tmp)], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise ValueError(f"could not read the recording: {r.stderr.strip()}")
+        got = wav_duration(tmp)
+        if got <= 5.5:  # Turbo refuses 5 seconds or less
+            raise ValueError(f"the clip is only {got:.1f} seconds long; at least 6 are needed, 10-15 are better")
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dst
 
 
 def _silence_library() -> None:

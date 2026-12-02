@@ -8,7 +8,8 @@ import sys
 import threading
 from pathlib import Path
 
-from .chatterbox_tts import INSTALL_HINT, MAX_CHARS as CHATTERBOX_MAX_CHARS, ChatterboxEngine
+from .chatterbox_tts import (INSTALL_HINT, MAX_CHARS as CHATTERBOX_MAX_CHARS, VOICES_DIR, ChatterboxEngine,
+                             find_voice, save_voice, saved_voices)
 from .converter import CancelledError, ConvertOptions, Converter
 from .epub_parser import detect_language_from_text, load_book
 from .voices import LANGUAGES, VOICES, default_voice, iso_to_kokoro
@@ -32,7 +33,7 @@ def parse_ranges(spec: str, n: int) -> list[int]:
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="epub2audiobook", description="Convert an EPUB into a chaptered M4B audiobook with Kokoro or Chatterbox TTS.")
-    p.add_argument("epub", help="input .epub file")
+    p.add_argument("epub", nargs="?", help="input .epub file")
     p.add_argument("-o", "--output", help="output .m4b (default: next to the epub)")
     p.add_argument("-l", "--list", action="store_true", help="list detected sections and exit")
     p.add_argument("--dump-text", metavar="N", type=int, help="print the extracted narration text of section N and exit")
@@ -42,7 +43,12 @@ def main(argv=None):
                    help="speech engine (default: kokoro). Chatterbox is English only, much slower, and can clone a voice")
     p.add_argument("--lang", choices=sorted(LANGUAGES), help="Kokoro language code (default: from EPUB metadata)")
     p.add_argument("-v", "--voice", help="Kokoro voice id (default: best voice for the language), or for Chatterbox a "
-                   "recording of the voice to clone, 10-30 seconds of clean speech (default: its built-in voice)")
+                   "saved voice name or a recording to clone, 10-30 seconds of clean speech (default: its built-in voice)")
+    p.add_argument("--save-voice", metavar="NAME", help="keep a clip of the -v recording as a Chatterbox voice and exit; "
+                   "afterwards use it with -v NAME")
+    p.add_argument("--voice-start", metavar="TIME", default="0", help="with --save-voice: where the clip starts, "
+                   "in seconds or as mm:ss (default: 0)")
+    p.add_argument("--voice-length", metavar="SEC", type=float, default=30.0, help="with --save-voice: clip length (default: 30)")
     p.add_argument("-s", "--speed", type=float, default=1.0)
     p.add_argument("--exaggeration", type=float, help="chatterbox only: expressiveness, 0.25-2 (default: 0.5)")
     p.add_argument("--cfg-weight", type=float, help="chatterbox only: 0-1, lower is slower paced (default: 0.5)")
@@ -56,19 +62,33 @@ def main(argv=None):
     p.add_argument("--voices", action="store_true", help="list available voices and exit")
     args = p.parse_args(argv)
 
+    if args.save_voice:
+        if not args.voice or not Path(args.voice).is_file():
+            p.error("--save-voice needs -v with an existing recording")
+        try:
+            clip = save_voice(args.save_voice, args.voice, args.voice_start, args.voice_length)
+        except ValueError as e:
+            p.error(str(e))
+        print(f"Saved {clip}\nListen to it, then use it with: -e chatterbox -v {args.save_voice}")
+        return 0
+
     if args.engine != "chatterbox" and (args.exaggeration is not None or args.cfg_weight is not None):
         p.error("--exaggeration and --cfg-weight need --engine chatterbox")
     if args.engine == "kokoro" and args.temperature is not None:
         p.error("--temperature needs --engine chatterbox or chatterbox-turbo")
     if args.engine != "kokoro":
-        if args.voice and not Path(args.voice).is_file():
-            p.error(f"--voice: no such recording: {args.voice} (Chatterbox clones an audio file)")
+        if args.voice and not find_voice(args.voice):
+            p.error(f"--voice: {args.voice!r} is neither a recording nor a saved voice "
+                    f"(saved: {', '.join(saved_voices()) or 'none'})")
         if not 0.5 <= args.speed <= 2.0:
             p.error("--speed must be between 0.5 and 2 with Chatterbox")
 
     if args.voices:
         if args.engine != "kokoro":
-            print("Chatterbox has one built-in voice; pass -v recording.wav to clone another.")
+            print(f"Saved voices ({VOICES_DIR}):")
+            for name in saved_voices():
+                print(f"     {name}")
+            print("Without -v the built-in voice is used. Add voices with --save-voice.")
             return 0
         for code, name in LANGUAGES.items():
             print(f"{code}  {name}")
@@ -76,6 +96,8 @@ def main(argv=None):
                 print(f"     {vid:14s} {label}")
         return 0
 
+    if not args.epub:
+        p.error("an .epub file is required")
     book = load_book(args.epub)
     lang = args.lang or book.kokoro_lang
     if not lang:
@@ -122,7 +144,7 @@ def main(argv=None):
         if importlib.util.find_spec("chatterbox") is None:
             print(f"Chatterbox is not installed. Run:\n  {INSTALL_HINT}", file=sys.stderr)
             return 2
-        voice = args.voice or ""
+        voice = str(find_voice(args.voice)) if args.voice else ""
         settings = {k: v for k, v in (("exaggeration", args.exaggeration), ("cfg_weight", args.cfg_weight),
                                       ("temperature", args.temperature)) if v is not None}
         engine = ChatterboxEngine(args.device, turbo=args.engine == "chatterbox-turbo", **settings)
