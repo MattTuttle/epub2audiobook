@@ -2,7 +2,8 @@
 
 The goal is clean narration text: no footnote/endnote markers, no page numbers, no running
 headers/footers, no navigation / index / copyright boilerplate (those sections are detected and
-unselected by default, but the user can override in the GUI).
+unselected by default, but the user can override in the GUI). Footnotes are kept aside and can be put
+back as "note" blocks, see Book.use_footnotes.
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ except Exception:  # older bs4
     pass
 from ebooklib import epub, ITEM_DOCUMENT, ITEM_IMAGE, ITEM_COVER
 
+from .footnotes import mark_notes, place_notes, strip_tokens
 from .voices import iso_to_kokoro
 
 # --------------------------------------------------------------------------------------
@@ -34,9 +36,15 @@ from .voices import iso_to_kokoro
 
 @dataclass
 class Block:
-    kind: str          # 'heading' | 'para' | 'break'
+    kind: str          # 'heading' | 'para' | 'break' | 'note'
     text: str = ""
     level: int = 0     # heading level (1..6)
+    continued: bool = False   # note: a further paragraph of the note before it
+
+    def as_text(self) -> str:
+        """For showing the narration text to the user."""
+        return {"break": "* * *", "heading": f"## {self.text}", "note": f"    [Footnote: {self.text}]"}.get(
+            self.kind, self.text)
 
 
 @dataclass
@@ -47,6 +55,8 @@ class Chapter:
     kind: str
     blocks: list[Block] = field(default_factory=list)
     include_default: bool = True
+    blocks_plain: list[Block] = field(default_factory=list, repr=False)   # `blocks` without and with footnotes
+    blocks_noted: list[Block] = field(default_factory=list, repr=False)
 
     @property
     def words(self) -> int:
@@ -77,6 +87,17 @@ class Book:
     @property
     def author(self) -> str:
         return ", ".join(self.authors)
+
+    @property
+    def footnotes(self) -> int:
+        """How many footnotes use_footnotes can add."""
+        return sum(b.kind == "note" and not b.continued for ch in self.chapters
+                   if ch.kind != "footnotes" for b in ch.blocks_noted)
+
+    def use_footnotes(self, on: bool) -> None:
+        """Put each footnote after the sentence it belongs to, or leave them all out (as after loading)."""
+        for ch in self.chapters:
+            ch.blocks = ch.blocks_noted if on else ch.blocks_plain
 
 
 # --------------------------------------------------------------------------------------
@@ -578,6 +599,17 @@ def load_book(path: str | Path) -> Book:
     toc = _toc_map(book)
     landmarks = _landmarks_map(book)
 
+    soups: dict[str, BeautifulSoup] = {}
+    for item in book.get_items_of_type(ITEM_DOCUMENT):
+        try:
+            soups[item.get_name()] = BeautifulSoup(item.get_content(), "lxml")
+        except Exception:
+            continue
+    notes = mark_notes({item.get_name(): soups[item.get_name()] for item in book.get_items_of_type(ITEM_DOCUMENT)
+                        if item.get_name() in soups and "nav" not in (getattr(item, "properties", []) or [])})
+    note_texts = [_note_paragraphs(els) for els in notes.elements]
+    kokoro_lang = iso_to_kokoro(lang)
+
     chapters: list[Chapter] = []
     idx = 0
     for spine_entry in book.spine:
@@ -586,19 +618,25 @@ def load_book(path: str | Path) -> Book:
         if item is None or item.get_type() != ITEM_DOCUMENT:
             continue
         href = item.get_name()
-        try:
-            soup = BeautifulSoup(item.get_content(), "lxml")
-        except Exception:
+        soup = soups.get(href)
+        if soup is None:
             continue
         body = soup.body or soup
         props = getattr(item, "properties", []) or []
         doc_kind = "toc" if "nav" in props else _doc_epub_type(soup)
         raw_copy = BeautifulSoup(str(body), "lxml")
         _clean_soup(body)
-        blocks = _postprocess_blocks(_extract_blocks(body))
+        marked = _postprocess_blocks(_extract_blocks(body))
+        blocks = [Block(b.kind, strip_tokens(b.text), b.level) for b in marked]
+        blocks = [b for b in blocks if b.text or b.kind == "break"]
+        noted = place_notes(marked, note_texts.__getitem__, kokoro_lang or "a",
+                            lambda text, continued: Block("note", text, continued=continued),
+                            lambda text: Block("para", text))
         kind = _classify(str(item_id), href, landmarks.get(_href_key(href)), doc_kind, blocks, raw_copy)
         if kind in {"body", "frontmatter", "backmatter"} and not blocks:
             kind = "empty"
+        if href in notes.files and kind in BODY_KINDS:
+            kind = "footnotes"
 
         ttl = toc.get(_href_key(href))
         if not ttl:
@@ -609,15 +647,24 @@ def load_book(path: str | Path) -> Book:
             ttl = _title_from_id(str(item_id)) or f"Section {idx + 1}"
         idx += 1
         chapters.append(Chapter(index=idx, href=href, title=ttl[:120], kind=kind, blocks=blocks,
-                                include_default=(kind in BODY_KINDS)))
+                                include_default=(kind in BODY_KINDS),
+                                blocks_plain=blocks, blocks_noted=noted))
 
     _strip_running_lines(chapters)
     for ch in chapters:
         if ch.include_default and ch.words == 0:
             ch.include_default = False
     return Book(path=path, title=_norm_ws(title), subtitle=subtitle, authors=authors, language_iso=lang,
-                kokoro_lang=iso_to_kokoro(lang), year=year, cover_bytes=cover_bytes, cover_ext=cover_ext,
+                kokoro_lang=kokoro_lang, year=year, cover_bytes=cover_bytes, cover_ext=cover_ext,
                 chapters=chapters)
+
+
+def _note_paragraphs(elements: list[Tag]) -> list[str]:
+    body = BeautifulSoup("<body></body>", "lxml").body
+    for el in elements:
+        body.append(el)
+    _clean_soup(body)
+    return [b.text for b in _extract_blocks(body) if b.text]
 
 
 def _title_from_id(item_id: str) -> Optional[str]:
@@ -644,7 +691,10 @@ def _strip_running_lines(chapters: list[Chapter]) -> None:
     if not repeated:
         return
     for ch in chapters:
-        ch.blocks = [b for b in ch.blocks if not (b.kind == "para" and b.text.lower() in repeated)]
+        ch.blocks_plain, ch.blocks_noted = (
+            [b for b in blocks if not (b.kind == "para" and b.text.lower() in repeated)]
+            for blocks in (ch.blocks_plain, ch.blocks_noted))
+        ch.blocks = ch.blocks_plain
 
 
 def detect_language_from_text(chapters: list[Chapter]) -> Optional[str]:

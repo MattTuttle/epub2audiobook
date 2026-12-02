@@ -23,6 +23,8 @@ https://github.com/user-attachments/assets/d7159dc1-c76a-4f7b-99f8-bb99cad2c0a2
   "also by" and ad pages. Inside the text it strips footnote/endnote markers, page numbers,
   page-break anchors, figures, captions and repeated running headers. Every section is listed with its
   detected type so you can tick or untick anything, and double-click to see exactly what will be read.
+- **Footnotes where they belong,** if you want them: each is read after the sentence with its marker, between two
+  soft chimes. Good for novels with jokes in the footnotes, less so for books full of citations.
 - **Human-like continuity.** One consistent voice, sentence-aware chunking, and controlled pauses
   (short between sentences, longer between paragraphs, headings and scene breaks). Opening credits
   ("Title. Subtitle. Written by …", localized) and chapter titles are read like a professional
@@ -163,6 +165,12 @@ Android: any audiobook player that reads M4B (Smart AudioBook Player, Voice, Lis
 .venv\Scripts\python.exe -m epub2audiobook book.epub --help
 ```
 
+### Footnotes
+
+`--footnotes` (*Read footnotes* in the GUI) reads each footnote after the sentence it belongs to, with a rising chime
+before it and a falling one after it. Without it footnotes are skipped. `--list` shows how many were found, and
+`--dump-text N --footnotes` shows where they go. Only footnotes whose marker links to them can be found.
+
 ### Fixing pronunciations
 
 Respell a word the way it should sound: `--say Wyrd=Weird`. For words that come up in many books, put one
@@ -211,6 +219,7 @@ watermark in everything it generates. Try one short section first (`-c 8`) to ju
 | File | Purpose |
 |---|---|
 | `epub2audiobook/epub_parser.py` | EPUB → chapters/blocks; section classification; note/page-number/header stripping |
+| `epub2audiobook/footnotes.py` | finding footnotes by their links and placing them in the text |
 | `epub2audiobook/textproc.py` | text normalisation (note markers, typography, roman numerals) and sentence-aware chunking |
 | `epub2audiobook/pronounce.py` | respelling of mispronounced words |
 | `epub2audiobook/tts.py` | Kokoro engine wrapper (device selection, per-language pipelines) |

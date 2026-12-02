@@ -59,6 +59,8 @@ def main(argv=None):
     p.add_argument("--bitrate", default="64k")
     p.add_argument("--no-titles", action="store_true", help="do not announce chapter titles")
     p.add_argument("--no-credits", action="store_true", help="skip the opening credits (title, subtitle, author)")
+    p.add_argument("--footnotes", action="store_true",
+                   help="read each footnote after the sentence it belongs to, between two chimes (default: skip them)")
     p.add_argument("--keep", action="store_true", help="keep per-chapter WAV work files")
     p.add_argument("--work-dir")
     p.add_argument("--voices", action="store_true", help="list available voices and exit")
@@ -106,6 +108,7 @@ def main(argv=None):
     if not args.epub:
         p.error("an .epub file is required")
     book = load_book(args.epub)
+    book.use_footnotes(args.footnotes)
     lang = args.lang or book.kokoro_lang
     if not lang:
         guess = detect_language_from_text(book.chapters)
@@ -121,12 +124,15 @@ def main(argv=None):
         if args.dump_text:
             ch = book.chapters[args.dump_text - 1]
             for b in ch.blocks:
-                print("* * *" if b.kind == "break" else (f"## {b.text}" if b.kind == "heading" else b.text))
+                print(b.as_text())
                 print()
             return 0
         print(f"{'#':>3}  {'sel':3}  {'type':14} {'words':>7}  title")
         for ch in book.chapters:
             print(f"{ch.index:>3}  {'[x]' if ch.include_default else '[ ]'}  {ch.kind:14} {ch.words:>7}  {ch.title}")
+        if book.footnotes:
+            print(f"{book.footnotes} footnotes" + (", read where they occur" if args.footnotes else
+                                                   " are skipped; read them with --footnotes"))
         return 0
 
     if args.all:

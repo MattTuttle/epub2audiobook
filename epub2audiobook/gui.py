@@ -274,10 +274,14 @@ class MainFrame(wx.Frame):
         self.chk_credits.SetValue(self.settings.get("read_credits", True))
         self.chk_titles = wx.CheckBox(sb, label="Announce chapter titles")
         self.chk_titles.SetValue(self.settings.get("read_titles", True))
+        self.chk_notes = wx.CheckBox(sb, label="Read footnotes")
+        self.chk_notes.SetToolTip("Reads each footnote after the sentence it belongs to, between two chimes.")
+        self.chk_notes.SetValue(self.settings.get("read_footnotes", False))
+        self.chk_notes.Bind(wx.EVT_CHECKBOX, self.on_footnotes)
         self.chk_keep = wx.CheckBox(sb, label="Keep work files when finished")
         self.chk_keep.SetToolTip("Then, after a pronunciation is fixed, converting again only redoes the passages with that word.")
         self.chk_keep.SetValue(self.settings.get("keep_work_files", False))
-        for c in (self.chk_credits, self.chk_titles, self.chk_keep):
+        for c in (self.chk_credits, self.chk_titles, self.chk_notes, self.chk_keep):
             set_sz.Add(c, 0, wx.LEFT | wx.RIGHT | wx.TOP, d(4))
         self.btn_pronounce = wx.Button(sb, label="Pronunciations…")
         set_sz.Add(self.btn_pronounce, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, d(4))
@@ -538,7 +542,7 @@ class MainFrame(wx.Frame):
     def _busy(self, busy: bool):
         for w in (self.epub_picker, self.out_picker, self.btn_convert, self.btn_preview, self.btn_all, self.btn_none,
                   self.btn_smart, self.lang_choice, self.voice_choice, self.speed, self.device_choice, self.bitrate_choice,
-                  self.chk_titles, self.chk_credits, self.chk_keep, self.engine_choice, self.btn_add_voice,
+                  self.chk_titles, self.chk_credits, self.chk_notes, self.chk_keep, self.engine_choice, self.btn_add_voice,
                   self.btn_pronounce, *(spin for _, spin in self.cb_controls.values())):
             w.Enable(not busy)
         self.btn_cancel.Enable(busy)
@@ -571,6 +575,7 @@ class MainFrame(wx.Frame):
 
     def _book_loaded(self, book: Book, iso_guess: Optional[str]):
         self.book = book
+        book.use_footnotes(self.chk_notes.GetValue())
         self._busy(False)
         self._set_wrapped(self.lbl_title, book.title + (f": {book.subtitle}" if book.subtitle else ""))
         self._set_wrapped(self.lbl_author, book.author)
@@ -604,8 +609,7 @@ class MainFrame(wx.Frame):
             idx = self.list.InsertItem(i, str(ch.index))
             self.list.SetItem(idx, 1, ch.title)
             self.list.SetItem(idx, 2, ch.kind)
-            self.list.SetItem(idx, 3, f"{ch.words:,}")
-            self.list.SetItem(idx, 4, fmt_minutes(ch.words / WORDS_PER_MIN))
+            self._set_length_cols(idx, ch)
             self.list.CheckItem(idx, ch.include_default)
             if not ch.include_default:
                 self.list.SetItemTextColour(idx, wx.Colour(130, 130, 130))
@@ -616,9 +620,23 @@ class MainFrame(wx.Frame):
         skipped = [c.title for c in book.chapters if not c.include_default]
         self._log(f"Loaded '{book.title}': {len(book.chapters)} sections, {sum(c.words for c in book.chapters):,} words. "
                   f"Skipping by default: {len(skipped)} ({', '.join(s[:25] for s in skipped[:8])}{'…' if len(skipped) > 8 else ''})")
+        if book.footnotes:
+            self._log(f"This book has {book.footnotes} footnotes. 'Read footnotes' decides whether they are read.")
         self.lbl_status.SetLabel("Review the chapter selection, then Convert.")
         self.Layout()
         self._rewrap()
+
+    def _set_length_cols(self, row: int, ch: Chapter):
+        self.list.SetItem(row, 3, f"{ch.words:,}")
+        self.list.SetItem(row, 4, fmt_minutes(ch.words / WORDS_PER_MIN))
+
+    def on_footnotes(self, _):
+        if not self.book:
+            return
+        self.book.use_footnotes(self.chk_notes.GetValue())
+        for row, ch in enumerate(self.book.chapters):
+            self._set_length_cols(row, ch)
+        self._update_selection_label()
 
     def on_show_text(self, _):
         i = self.list.GetFirstSelected()
@@ -628,12 +646,7 @@ class MainFrame(wx.Frame):
         ch = self.book.chapters[i]
         lines = []
         for b in ch.blocks:
-            if b.kind == "break":
-                lines.append("\n* * *\n")
-            elif b.kind == "heading":
-                lines.append(f"\n## {b.text}\n")
-            else:
-                lines.append(b.text + "\n")
+            lines.append(f"\n{b.as_text()}\n" if b.kind in ("break", "heading") else b.as_text() + "\n")
         TextPreviewDialog(self, ch.title, "\n".join(lines) or "(no narratable text)").ShowModal()
 
     # ------------------------------------------------------------------ preview
@@ -739,7 +752,8 @@ class MainFrame(wx.Frame):
             self.settings.update({k: round(spin.GetValue(), 2) for k, (_, spin) in self.cb_controls.items()})
         self.settings.update({"engine": request[0], "lang": lang, "speed": opts.speed,
                               "device": opts.device, "bitrate": opts.bitrate, "read_titles": opts.read_titles,
-                              "read_credits": opts.read_credits, "keep_work_files": opts.keep_work_files,
+                              "read_credits": opts.read_credits, "read_footnotes": self.chk_notes.GetValue(),
+                              "keep_work_files": opts.keep_work_files,
                               "last_out_dir": str(Path(out).parent)})
         save_settings(self.settings)
         self._stop_preview()

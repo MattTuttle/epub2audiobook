@@ -70,6 +70,21 @@ def normalize_level(a: np.ndarray, target_rms_db: float = -20.0, peak_db: float 
     return np.clip(a * gain, -1.0, 1.0).astype(np.float32)
 
 
+def chime(loudness: float, closing: bool = False, sr: int = SAMPLE_RATE) -> np.ndarray:
+    """Two soft bell notes, rising before a footnote and falling after it. `loudness` is the RMS of the speech."""
+    notes = (880.0, 659.26) if closing else (659.26, 880.0)
+    gap, ring = 0.13, 0.75
+    out = np.zeros(int((gap + ring) * sr), dtype=np.float32)
+    t = np.arange(int(ring * sr)) / sr
+    for i, f in enumerate(notes):
+        tone = sum(amp * np.sin(2 * np.pi * f * ratio * t) * np.exp(-t * decay)
+                   for ratio, amp, decay in ((1.0, 1.0, 7.0), (2.0, 0.25, 12.0), (3.01, 0.08, 20.0)))
+        tone *= np.minimum(1.0, t / 0.006) * np.minimum(1.0, (ring - t) / 0.1)      # no clicks
+        start = int(i * gap * sr)
+        out[start:start + t.size] += tone.astype(np.float32)
+    return out * (2.2 * loudness * (0.75 if closing else 1.0) / float(np.max(np.abs(out))))
+
+
 def write_wav(path: str | Path, a: np.ndarray, sr: int = SAMPLE_RATE) -> None:
     sf.write(str(path), a, sr, subtype="PCM_16")
 

@@ -22,7 +22,7 @@ import numpy as np
 import soundfile as sf
 
 from . import __version__
-from .audio import (SAMPLE_RATE, build_m4b, encode_chapter_aac, fade_edges, find_ffmpeg, fmt_hms, normalize_level,
+from .audio import (SAMPLE_RATE, build_m4b, chime, encode_chapter_aac, fade_edges, find_ffmpeg, fmt_hms, normalize_level,
                     prepare_cover, silence, trim_silence, write_wav)
 from .chatterbox_tts import ChatterboxEngine
 from .epub_parser import Book, Chapter
@@ -93,6 +93,10 @@ class ConvertOptions:
         d["v"] = __version__
         return repr(sorted(d.items()))
 
+
+# around footnotes, in seconds (the pause of the paragraph before adds to it)
+PAUSE_CHIME = 0.1          # between a chime and the footnote; the chime itself fades out
+PAUSE_AFTER_NOTE = 0.2
 
 ProgressCb = Callable[[float, str], None]
 LogCb = Callable[[str], None]
@@ -360,8 +364,11 @@ class Converter:
                 parts += [a, silence(opt.pause_heading)]
             self.done_chars += len(ch.title)
         chunk_count = 0
-        for b in blocks:
+        chimes: dict[int, bool] = {}       # index in parts -> closing; made at the end, to match the chapter's loudness
+        for bi, b in enumerate(blocks):
             self._check_cancel()
+            note = b.kind == "note"
+            block_start = len(parts)
             if b.kind == "break":
                 parts.append(silence(opt.pause_break))
                 continue
@@ -387,6 +394,18 @@ class Converter:
                 self.done_chars += len(chunk)
                 if chunk_count % 4 == 0:
                     self._report(label)
+            if note and len(parts) > block_start:
+                if not b.continued:
+                    chimes[block_start] = False
+                    parts[block_start:block_start] = [silence(0), silence(PAUSE_CHIME)]
+                if bi + 1 == len(blocks) or blocks[bi + 1].kind != "note":
+                    parts[-1] = silence(PAUSE_CHIME * 2)
+                    chimes[len(parts)] = True
+                    parts += [silence(0), silence(PAUSE_AFTER_NOTE)]
+        if chimes:
+            loudness = float(np.sqrt(np.mean(np.square(np.concatenate(parts), dtype=np.float64))))
+            for i, closing in chimes.items():
+                parts[i] = chime(loudness, closing)
         parts.append(silence(opt.pause_chapter_end))
         return np.concatenate(parts) if parts else silence(1.0)
 
