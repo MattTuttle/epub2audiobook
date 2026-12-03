@@ -140,7 +140,11 @@ Remove it with `uv tool uninstall epub2audiobook`, and delete those two files.
 5. **Convert to M4B.** The status line shows progress and ETA, the *Status* column tracks each
    chapter (synthesizing → encoding → done), and the log shows details. *Cancel* keeps everything
    finished so far, so the next run with the same settings continues there.
-6. When finished, **Test in player** opens the M4B in the built-in player. Its *Checks* line confirms
+6. **Several books:** set up a book, press **Add to queue**, and load the next one. **Start queue** converts them one
+   after another, each with the settings it was added with. You can also add books while a conversion is running.
+   Adding a book again replaces its settings. If a book fails, the queue goes on with the next; *Cancel* stops the
+   whole queue, and *Start queue* continues it. The queue is not kept when you close the program.
+7. When finished, **Test in player** opens the M4B in the built-in player. Its *Checks* line confirms
    chapters, cover, tags and the Apple audiobook flag.
 
 Settings (voice per language, speed, bitrate, …) are remembered in `%USERPROFILE%\.epub2audiobook.json`.
@@ -257,7 +261,7 @@ watermark in everything it generates. Try one short section first (`-c 8`) to ju
 
 - Kokoro voice blending (mix two voices into a custom one).
 - A second TTS engine for languages Kokoro lacks (German, Russian, Korean, …), e.g. Qwen3-TTS.
-- Batch conversion of several EPUBs.
+- Batch conversion of several EPUBs on the command line (the GUI has a queue).
 
 ## Credits & license
 

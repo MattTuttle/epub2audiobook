@@ -1,12 +1,14 @@
 """wxPython GUI for the EPUB -> M4B converter."""
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
 import tempfile
 import threading
 import traceback
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
@@ -37,6 +39,28 @@ CB_CONTROLS = {
 }
 
 STATUS_TEXT = {"synth": "synthesizing…", "encode": "encoding…", "done": "✓ done", "cached": "✓ cached"}
+JOB_STATUS = {"waiting": "waiting", "running": "converting…", "done": "✓ done", "cancelled": "cancelled", "failed": "✗ failed"}
+
+
+@dataclass
+class Job:
+    """A book in the queue, with everything needed to convert it whatever happens in the window meanwhile."""
+    source: Book            # as loaded in the window, to tell whether its chapters are the ones on show
+    book: Book              # a copy with only the chapters to narrate, see snapshot()
+    options: ConvertOptions
+    engine_request: tuple[str, str, dict[str, float]]
+    voice_label: str
+    state: str = "waiting"  # a JOB_STATUS key
+    error: str = ""
+
+    @property
+    def output_key(self) -> str:
+        return os.path.normcase(os.path.abspath(self.options.output_path))
+
+
+def snapshot(book: Book, chapters: list[Chapter]) -> Book:
+    """Book.use_footnotes swaps the blocks of the loaded chapters; these copies keep the ones they have now."""
+    return replace(book, chapters=[copy.copy(ch) for ch in chapters])
 
 
 def load_settings() -> dict:
@@ -167,6 +191,11 @@ class MainFrame(wx.Frame):
         self.engine: Optional[KokoroEngine | ChatterboxEngine] = None
         self._engine_spec: Optional[tuple[str, str]] = None   # (engine, device) that self.engine was made for
         self.worker: Optional[threading.Thread] = None
+        self.jobs: list[Job] = []
+        self._job: Optional[Job] = None        # the one being converted
+        self._queue_rows: list[Job] = []       # self.jobs as last shown
+        self._run: list[Job] = []              # those converted since the queue was started
+        self._working = False                  # loading a book or making a preview
         self.cancel_event = threading.Event()
         self.settings = load_settings()
         self._preview_sound: Optional[wx.adv.Sound] = None
@@ -326,18 +355,43 @@ class MainFrame(wx.Frame):
         prow2 = wx.BoxSizer(wx.HORIZONTAL)
         self.gauge = wx.Gauge(panel, range=1000)
         prow2.Add(self.gauge, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, d(8))
+        self.btn_add = wx.Button(panel, label="Add to queue")
+        self.btn_add.SetToolTip("Adds this book with the current settings. If a conversion is running, it follows by itself.")
         self.btn_convert = wx.Button(panel, label="Convert to M4B")
+        self.btn_convert.SetToolTip("Adds this book to the queue and starts the queue.")
         self.btn_convert.SetFont(self.btn_convert.GetFont().Bold())
         self.btn_cancel = wx.Button(panel, label="Cancel")
         self.btn_cancel.Disable()
+        prow2.Add(self.btn_add, 0, wx.RIGHT, d(4))
         prow2.Add(self.btn_convert, 0, wx.RIGHT, d(4))
         prow2.Add(self.btn_cancel, 0)
         root.Add(prow2, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, d(10))
         self.lbl_status = wx.StaticText(panel, label="Load an EPUB to begin.")
         root.Add(self.lbl_status, 0, wx.LEFT | wx.RIGHT | wx.TOP, d(10))
+        bottom = wx.BoxSizer(wx.HORIZONTAL)
+        q_sz = wx.StaticBoxSizer(wx.VERTICAL, panel, "Queue (double-click a finished book to play it)")
+        qb = q_sz.GetStaticBox()
+        self.queue = wx.ListCtrl(qb, style=wx.LC_REPORT | wx.LC_SINGLE_SEL, size=wx.Size(d(480), d(110)))
+        for i, (name, w) in enumerate([("Book", 220), ("Voice", 130), ("Status", 100)]):
+            self.queue.InsertColumn(i, name, width=d(w))
+        q_sz.Add(self.queue, 1, wx.EXPAND | wx.ALL, d(4))
+        qrow = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_start = wx.Button(qb, label="Start queue")
+        self.btn_start.SetToolTip("Converts the waiting books, and tries cancelled and failed ones again.")
+        self.btn_up = wx.Button(qb, label="▲", size=d(wx.Size(36, -1)))
+        self.btn_up.SetToolTip("Move up")
+        self.btn_down = wx.Button(qb, label="▼", size=d(wx.Size(36, -1)))
+        self.btn_down.SetToolTip("Move down")
+        self.btn_remove = wx.Button(qb, label="Remove")
+        self.btn_clear = wx.Button(qb, label="Clear finished")
+        for b in (self.btn_start, self.btn_up, self.btn_down, self.btn_remove, self.btn_clear):
+            qrow.Add(b, 0, wx.RIGHT, d(4))
+        q_sz.Add(qrow, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, d(4))
+        bottom.Add(q_sz, 0, wx.EXPAND | wx.RIGHT, d(10))
         self.log = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL, size=wx.Size(-1, d(120)))
         self.log.SetFont(wx.Font(wx.FontInfo(9).Family(wx.FONTFAMILY_TELETYPE)))
-        root.Add(self.log, 0, wx.EXPAND | wx.ALL, d(10))
+        bottom.Add(self.log, 1, wx.EXPAND)
+        root.Add(bottom, 0, wx.EXPAND | wx.ALL, d(10))
         panel.SetSizer(root)
 
         # events
@@ -355,13 +409,23 @@ class MainFrame(wx.Frame):
         self.btn_preview.Bind(wx.EVT_BUTTON, self.on_preview)
         self.btn_stop_preview.Bind(wx.EVT_BUTTON, lambda e: self._stop_preview())
         self.btn_player.Bind(wx.EVT_BUTTON, lambda e: self.open_player(self._last_output))
+        self.btn_add.Bind(wx.EVT_BUTTON, lambda e: self._enqueue("Add to queue"))
         self.btn_convert.Bind(wx.EVT_BUTTON, self.on_convert)
-        self.btn_cancel.Bind(wx.EVT_BUTTON, lambda e: self.cancel_event.set())
+        self.btn_start.Bind(wx.EVT_BUTTON, self.on_start_queue)
+        self.btn_up.Bind(wx.EVT_BUTTON, lambda e: self._move_job(-1))
+        self.btn_down.Bind(wx.EVT_BUTTON, lambda e: self._move_job(1))
+        self.btn_remove.Bind(wx.EVT_BUTTON, self.on_remove_job)
+        self.btn_clear.Bind(wx.EVT_BUTTON, self.on_clear_finished)
+        self.queue.Bind(wx.EVT_LIST_ITEM_SELECTED, lambda e: self._update_enabled())
+        self.queue.Bind(wx.EVT_LIST_ITEM_DESELECTED, lambda e: self._update_enabled())
+        self.queue.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.on_job_activated)
+        self.btn_cancel.Bind(wx.EVT_BUTTON, self.on_cancel)
         self.speed.Bind(wx.EVT_SPINCTRLDOUBLE, lambda e: self._update_selection_label())
         self.left.Bind(wx.EVT_SIZE, self._on_left_size)
 
         self._set_lang(self.settings.get("lang", "a"), voice=self.settings.get("voice"))
         self._show_engine_controls()
+        self._update_enabled()
 
     # ------------------------------------------------------------------ helpers
     def _log(self, msg: str):
@@ -529,9 +593,9 @@ class MainFrame(wx.Frame):
         est = words / (WORDS_PER_MIN * float(self.speed.GetValue() or 1.0))
         self.lbl_selection.SetLabel(f"{len(chs)} chapters selected — {words:,} words — about {fmt_minutes(est)} of audio")
 
-    def _set_status_col(self, chapter_index: int, state: str):
+    def _set_status_col(self, job: Job, chapter_index: int, state: str):
         """chapter_index is Chapter.index (1-based); 0 = opening credits (not in the list)."""
-        if not self.book or chapter_index <= 0:
+        if self.book is not job.source or chapter_index <= 0:
             return
         row = chapter_index - 1
         if 0 <= row < self.list.GetItemCount():
@@ -540,12 +604,31 @@ class MainFrame(wx.Frame):
                 self.list.EnsureVisible(row)
 
     def _busy(self, busy: bool):
-        for w in (self.epub_picker, self.out_picker, self.btn_convert, self.btn_preview, self.btn_all, self.btn_none,
+        """While a book is being loaded or a preview made. A conversion only blocks what would disturb it."""
+        self._working = busy
+        self._update_enabled()
+
+    def _update_enabled(self):
+        for w in (self.epub_picker, self.out_picker, self.btn_add, self.btn_all, self.btn_none,
                   self.btn_smart, self.lang_choice, self.voice_choice, self.speed, self.device_choice, self.bitrate_choice,
                   self.chk_titles, self.chk_credits, self.chk_notes, self.chk_keep, self.engine_choice, self.btn_add_voice,
                   self.btn_pronounce, *(spin for _, spin in self.cb_controls.values())):
-            w.Enable(not busy)
-        self.btn_cancel.Enable(busy)
+            w.Enable(not self._working)
+        idle = not self._working and self._job is None
+        self.btn_convert.Enable(idle)
+        self.btn_preview.Enable(idle)       # it needs the engine, and may need another one
+        self.btn_start.Enable(idle and any(j.state != "done" for j in self.jobs))
+        self.btn_cancel.Enable(self._job is not None and not self.cancel_event.is_set())
+        i = self.queue.GetFirstSelected()
+        self.btn_up.Enable(i > 0)
+        self.btn_down.Enable(0 <= i < len(self.jobs) - 1)
+        self.btn_remove.Enable(0 <= i < len(self.jobs) and self.jobs[i] is not self._job)
+        self.btn_clear.Enable(any(j.state == "done" for j in self.jobs))
+
+    def _set_status(self, msg: str):
+        """For everything but the conversion itself, whose progress is not to be overwritten."""
+        if self._job is None:
+            self.lbl_status.SetLabel(msg)
 
     # ------------------------------------------------------------------ load
     def on_epub_chosen(self, _):
@@ -553,7 +636,7 @@ class MainFrame(wx.Frame):
         if not path or not os.path.exists(path):
             return
         self.settings["last_epub_dir"] = str(Path(path).parent)
-        self.lbl_status.SetLabel("Parsing EPUB…")
+        self._set_status("Parsing EPUB…")
         self._busy(True)
         self.btn_cancel.Disable()
 
@@ -569,7 +652,7 @@ class MainFrame(wx.Frame):
 
     def _load_failed(self, e: Exception):
         self._busy(False)
-        self.lbl_status.SetLabel("Failed to load EPUB.")
+        self._set_status("Failed to load EPUB.")
         self._log("ERROR: " + "".join(traceback.format_exception_only(type(e), e)).strip())
         wx.MessageBox(f"Could not read this EPUB:\n{e}", "Error", wx.ICON_ERROR)
 
@@ -622,7 +705,7 @@ class MainFrame(wx.Frame):
                   f"Skipping by default: {len(skipped)} ({', '.join(s[:25] for s in skipped[:8])}{'…' if len(skipped) > 8 else ''})")
         if book.footnotes:
             self._log(f"This book has {book.footnotes} footnotes. 'Read footnotes' decides whether they are read.")
-        self.lbl_status.SetLabel("Review the chapter selection, then Convert.")
+        self._set_status("Review the chapter selection, then convert the book or add it to the queue.")
         self.Layout()
         self._rewrap()
 
@@ -722,29 +805,74 @@ class MainFrame(wx.Frame):
             self._player = None
         evt.Skip()
 
-    # ------------------------------------------------------------------ convert
-    def on_convert(self, _):
+    # ------------------------------------------------------------------ queue
+    def _show_queue(self, select: Optional[Job] = None):
+        """Fill the list from self.jobs, keeping `select` (default: what was selected) selected."""
+        i = self.queue.GetFirstSelected()
+        if select is None and 0 <= i < len(self._queue_rows):
+            select = self._queue_rows[i]
+        self._queue_rows = list(self.jobs)
+        self.queue.DeleteAllItems()
+        for row, job in enumerate(self.jobs):
+            self.queue.InsertItem(row, job.book.title)
+            self.queue.SetItem(row, 1, job.voice_label)
+            self.queue.SetItem(row, 2, JOB_STATUS[job.state])
+            if job is select:
+                self.queue.Select(row)
+                self.queue.EnsureVisible(row)
+        self._update_enabled()
+
+    def _move_job(self, step: int):
+        i = self.queue.GetFirstSelected()
+        if 0 <= i < len(self.jobs) and 0 <= i + step < len(self.jobs):
+            self.jobs[i], self.jobs[i + step] = self.jobs[i + step], self.jobs[i]
+            self._show_queue()
+
+    def on_remove_job(self, _):
+        i = self.queue.GetFirstSelected()
+        if 0 <= i < len(self.jobs) and self.jobs[i] is not self._job:
+            del self.jobs[i]
+            self._show_queue(self.jobs[min(i, len(self.jobs) - 1)] if self.jobs else None)
+
+    def on_clear_finished(self, _):
+        self.jobs = [j for j in self.jobs if j.state != "done"]
+        self._show_queue()
+
+    def on_job_activated(self, evt):
+        job = self.jobs[evt.GetIndex()]
+        if job.state == "done":
+            self.open_player(job.options.output_path)
+
+    def _enqueue(self, title: str) -> bool:
+        """Put the loaded book in the queue with the current settings; False (after telling why) if it cannot be."""
         if not self.book:
-            wx.MessageBox("Load an EPUB first.", "Convert", wx.ICON_INFORMATION)
-            return
+            wx.MessageBox("Load an EPUB first.", title, wx.ICON_INFORMATION)
+            return False
         chapters = self._selected_chapters()
         if not chapters:
-            wx.MessageBox("No chapters are selected.", "Convert", wx.ICON_INFORMATION)
-            return
+            wx.MessageBox("No chapters are selected.", title, wx.ICON_INFORMATION)
+            return False
         out = self.out_picker.GetPath()
         if not out:
-            wx.MessageBox("Choose an output file.", "Convert", wx.ICON_INFORMATION)
-            return
+            wx.MessageBox("Choose an output file.", title, wx.ICON_INFORMATION)
+            return False
         if not out.lower().endswith(".m4b"):
             out += ".m4b"
-        narration = self._narration_options("Convert")
+        narration = self._narration_options(title)
         if narration is None:
-            return
+            return False
         request = self._engine_request()
         lang = self.current_lang()
         opts = ConvertOptions(output_path=out, **narration, bitrate=self.bitrate_choice.GetStringSelection() or "64k",
                               read_titles=self.chk_titles.GetValue(), read_credits=self.chk_credits.GetValue(),
                               keep_work_files=self.chk_keep.GetValue())
+        job = Job(self.book, snapshot(self.book, chapters), opts, request, self.voice_choice.GetStringSelection())
+        same = next((j for j in self.jobs if j.output_key == job.output_key), None)
+        if same and (same is self._job or os.path.abspath(same.book.path) != os.path.abspath(job.book.path)):
+            what = "is being converted to" if same is self._job else "in the queue has"
+            wx.MessageBox(f"'{same.book.title}' {what} the same output file:\n{out}\n\nChoose another output file.",
+                          title, wx.ICON_INFORMATION)
+            return False
         if request[0] == "kokoro":
             self.settings.update({"voice": opts.voice, f"voice_{lang}": opts.voice})
         else:
@@ -756,72 +884,131 @@ class MainFrame(wx.Frame):
                               "keep_work_files": opts.keep_work_files,
                               "last_out_dir": str(Path(out).parent)})
         save_settings(self.settings)
+        if same:    # the same book again: the new settings replace the old ones
+            self.jobs[self.jobs.index(same)] = job
+        else:
+            self.jobs.append(job)
+        self._show_queue(job)
+        done = "Updated in the queue" if same else "Added to the queue"
+        self._log(f"{done}: '{job.book.title}' ({len(chapters)} chapters) -> {out}")
+        self._set_status(f"{done}. Load another book, or start the queue.")
+        return True
+
+    # ------------------------------------------------------------------ convert
+    def on_convert(self, _):
+        if self._enqueue("Convert"):
+            self._start_queue()
+
+    def on_start_queue(self, _):
+        for job in self.jobs:
+            if job.state in ("cancelled", "failed"):
+                job.state = "waiting"
+        self._start_queue()
+
+    def _start_queue(self):
         self._stop_preview()
         self.cancel_event.clear()
-        self._busy(True)
+        self._run = []
+        self._next_job()
+
+    def _next_job(self):
+        """Convert the first waiting book; once there is none, the queue is finished."""
+        job = self._job = next((j for j in self.jobs if j.state == "waiting"), None)
+        if job is None:
+            self._show_queue()
+            self._queue_finished()
+            return
+        job.state, job.error = "running", ""
+        self._run.append(job)
+        self._show_queue()
         self.gauge.SetValue(0)
-        for row in range(self.list.GetItemCount()):
-            self.list.SetItem(row, 5, "")
+        if self.book is job.source:
+            for row in range(self.list.GetItemCount()):
+                self.list.SetItem(row, 5, "")
         self._log("=" * 60)
 
         def on_progress(frac: float, msg: str):
-            wx.CallAfter(self._on_progress, frac, msg)
+            wx.CallAfter(self._on_progress, job, frac, msg)
 
         def on_log(msg: str):
             wx.CallAfter(self._log, msg)
 
         def on_chapter(idx: int, state: str):
-            wx.CallAfter(self._set_status_col, idx, state)
+            wx.CallAfter(self._set_status_col, job, idx, state)
 
         def work():
             try:
-                conv = Converter(self.book, chapters, opts, on_progress, on_log, self.cancel_event, self._get_engine(request),
-                                 on_chapter=on_chapter)
-                result = conv.run()
-                wx.CallAfter(self._convert_done, result)
+                job.options.pronunciations = load_rules()   # they may have been corrected while the book was waiting
+                Converter(job.book, job.book.chapters, job.options, on_progress, on_log, self.cancel_event,
+                          self._get_engine(job.engine_request), on_chapter=on_chapter).run()
+                wx.CallAfter(self._job_ended, job, "done")
             except CancelledError:
-                wx.CallAfter(self._convert_cancelled)
+                wx.CallAfter(self._job_ended, job, "cancelled")
             except Exception as e:
-                wx.CallAfter(self._convert_failed, e)
+                wx.CallAfter(self._job_ended, job, "failed", str(e) or type(e).__name__, traceback.format_exc().strip())
 
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
 
-    def _on_progress(self, frac: float, msg: str):
-        self.gauge.SetValue(int(max(0.0, min(1.0, frac)) * 1000))
-        self.lbl_status.SetLabel(msg)
+    def on_cancel(self, _):
+        self.cancel_event.set()
+        self.lbl_status.SetLabel("Cancelling…")
+        self._update_enabled()
 
-    def _convert_done(self, result: str):
-        self._busy(False)
+    def _on_progress(self, job: Job, frac: float, msg: str):
+        if job is not self._job or self.cancel_event.is_set():
+            return
+        self.gauge.SetValue(int(max(0.0, min(1.0, frac)) * 1000))
+        waiting = sum(j.state == "waiting" for j in self.jobs)
+        self.lbl_status.SetLabel(f"{job.book.title[:40]}: {msg}" + (f"   •   {waiting} more in the queue" if waiting else ""))
+
+    def _job_ended(self, job: Job, state: str, error: str = "", details: str = ""):
+        job.state, job.error = state, error
+        if state == "done":
+            self._last_output = job.options.output_path
+        elif state == "failed":
+            self._log("ERROR: " + details)
+        if not self.cancel_event.is_set():
+            self._next_job()
+            return
+        self._job = None
+        self._show_queue()
+        self._log("Cancelled by user.")
+        self.lbl_status.SetLabel("Cancelled. Everything finished so far is kept; Start queue continues there.")
+
+    def _queue_finished(self):
+        done = [j for j in self._run if j.state == "done"]
+        failed = [j for j in self._run if j.state == "failed"]
+        self.RequestUserAttention()
+        if failed:
+            summary = f"{len(done)} of {len(self._run)} audiobooks created." if len(self._run) > 1 else "Conversion failed."
+            self.lbl_status.SetLabel(summary)
+            wx.MessageBox(summary + "\n\n" + "\n".join(f"'{j.book.title}' failed: {j.error}" for j in failed),
+                          "Error", wx.ICON_ERROR)
+            return
         self.gauge.SetValue(1000)
-        self._last_output = result
-        self.lbl_status.SetLabel(f"Done: {result}")
-        dlg = wx.MessageDialog(self, f"Audiobook created:\n{result}", "Finished",
-                               wx.YES_NO | wx.CANCEL | wx.ICON_INFORMATION)
+        outputs = [j.options.output_path for j in done]
+        self.lbl_status.SetLabel(f"Done: {outputs[0]}" if len(outputs) == 1 else f"Done: {len(outputs)} audiobooks created.")
+        dlg = wx.MessageDialog(self, ("Audiobook" if len(outputs) == 1 else f"{len(outputs)} audiobooks") + " created:\n"
+                               + "\n".join(outputs), "Finished", wx.YES_NO | wx.CANCEL | wx.ICON_INFORMATION)
         dlg.SetYesNoCancelLabels("▶ Test in player", "Open folder", "Close")
         r = dlg.ShowModal()
         dlg.Destroy()
         if r == wx.ID_YES:
-            self.open_player(result)
+            self.open_player(outputs[-1])
         elif r == wx.ID_NO:
-            open_in_explorer(result)
-
-    def _convert_cancelled(self):
-        self._busy(False)
-        self.lbl_status.SetLabel("Cancelled. Everything finished so far is kept; convert again with the same settings to continue.")
-        self._log("Cancelled by user.")
-
-    def _convert_failed(self, e: Exception):
-        self._busy(False)
-        self.lbl_status.SetLabel("Conversion failed.")
-        self._log("ERROR: " + "".join(traceback.format_exception(type(e), e, e.__traceback__)).strip())
-        wx.MessageBox(f"Conversion failed:\n{e}", "Error", wx.ICON_ERROR)
+            open_in_explorer(outputs[-1])
 
     def on_close(self, evt):
         if self.worker and self.worker.is_alive():
-            if wx.MessageBox("A conversion is running. Cancel it and quit?", "Quit", wx.YES_NO | wx.ICON_QUESTION) != wx.YES:
+            if wx.MessageBox("A conversion is running. Cancel it and quit? The queue is not saved.", "Quit",
+                             wx.YES_NO | wx.ICON_QUESTION) != wx.YES:
                 return
             self.cancel_event.set()
+        elif any(j.state == "waiting" for j in self.jobs):
+            if wx.MessageBox("There are books waiting in the queue, which is not saved. Quit anyway?", "Quit",
+                             wx.YES_NO | wx.ICON_QUESTION) != wx.YES:
+                return
         save_settings(self.settings)
         self._stop_preview()
         if self._player:
