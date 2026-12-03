@@ -244,7 +244,8 @@ class Converter:
                         break
                 f.result()  # re-raise encode errors
         except BaseException:
-            pool.shutdown(wait=False, cancel_futures=True)
+            # wait for the encodes in progress: a new run of this book would use the files they write and delete
+            pool.shutdown(wait=True, cancel_futures=True)
             raise
         pool.shutdown(wait=True)
 
