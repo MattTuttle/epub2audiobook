@@ -14,6 +14,7 @@ import re
 import subprocess
 import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
@@ -128,6 +129,9 @@ class ChatterboxEngine:
         self._builtin_conds = None
         self._voice = ""
         self._lock = threading.Lock()
+        # cuDNN keeps about 1 MB of RAM for every passage length it meets, separately for each thread, and does not free
+        # it when the thread ends. Conversions each have their own thread, so generate in one that outlives them.
+        self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chatterbox")
 
     def configure(self, **settings: float) -> None:
         """Set the sampling controls (see DEFAULTS); whatever is left out goes back to its default."""
@@ -167,6 +171,9 @@ class ChatterboxEngine:
         text = text.strip()
         if not any(c.isalnum() for c in text):  # the model babbles when given only punctuation
             return np.zeros(0, dtype=np.float32)
+        return change_tempo(self._thread.submit(self._generate, text, voice).result(), speed)
+
+    def _generate(self, text: str, voice: str) -> np.ndarray:
         import torch
         best, best_err = np.zeros(0, dtype=np.float32), float("inf")
         with self._lock:
@@ -181,7 +188,7 @@ class ChatterboxEngine:
                 if err == 0:
                     break
                 log.info("implausible length for %r, sampling again", text[:60])
-        return change_tempo(best, speed)
+        return best
 
     def release(self) -> None:
         with self._lock:

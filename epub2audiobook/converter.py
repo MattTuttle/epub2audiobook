@@ -7,10 +7,12 @@ callbacks + a cancel event.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import logging
 import os
 import shutil
+import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -215,6 +217,7 @@ class Converter:
                     tmp.replace(wav)
                 dur = sum(p.size for p in parts) / SAMPLE_RATE
                 del parts
+                _return_freed_memory()
                 spent = time.time() - t_ch
                 if ch is not None and self._reused_chars > reused_before:
                     pct = 100 * (self._reused_chars - reused_before) / max(1, ch.chars)
@@ -409,6 +412,15 @@ class Converter:
                 parts[i] = chime(loudness, closing)
         parts.append(silence(opt.pause_chapter_end))
         return parts
+
+
+def _return_freed_memory() -> None:
+    """glibc keeps most of a finished chapter's memory (gigabytes, if it is a whole book) unless told to return it."""
+    if sys.platform == "linux":
+        try:
+            ctypes.CDLL(None).malloc_trim(0)
+        except (OSError, AttributeError):   # not glibc
+            pass
 
 
 def _duration_of(m4a: Path, wav: Path) -> float:
